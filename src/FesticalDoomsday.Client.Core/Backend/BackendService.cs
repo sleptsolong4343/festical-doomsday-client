@@ -1799,6 +1799,7 @@ public sealed class BackendService : IDisposable
 
         // ---- Auto Training --------------------------------------------------
         private const double AutoTrainCheckIntervalSeconds = 4 * 60 * 60;
+        private const double AutoTrainRetryIntervalSeconds = 90;
         private const double AutoTrainReplyTimeoutSeconds = 30;
         private static readonly IReadOnlyDictionary<uint, uint> AutoTrainBuildingTroopTypes = new Dictionary<uint, uint>
         {
@@ -1813,8 +1814,9 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, int> _autoTrainCandidateIndexes = new();
         private readonly Dictionary<uint, HashSet<uint>> _autoTrainRejectedArmyIds = new();
         private readonly Dictionary<uint, AutoTrainChoice> _autoTrainChoices = new();
+        private readonly Dictionary<uint, AutoTrainCapacityLimit> _autoTrainCapacityLimits = new();
         private readonly HashSet<uint> _autoTrainAcceptedWork = new();
-        private bool _autoTrainMissingBarracksLogged;
+        private (string Status, string Message)? _autoTrainStall;
         private double _autoTrainNextCityRefreshAt;
         private volatile bool _autoTrainEnabled;
         private uint _autoTrainCount;
@@ -1822,6 +1824,7 @@ public sealed class BackendService : IDisposable
         private Thread? _autoTrainWorker;
         private volatile bool _autoTrainWorkerStop;
         private sealed record AutoTrainChoice(uint ArmyId, uint BatchCount);
+        private sealed record AutoTrainCapacityLimit(uint BarracksLevel, uint BatchCount);
         private sealed record AutoTrainPending(uint BarrackId, bool Collect, uint ArmyId, uint BatchCount, double SentAt);
 
         // ---- Auto Farm ------------------------------------------------------
@@ -1844,6 +1847,7 @@ public sealed class BackendService : IDisposable
         /// must stay a candidate and the slot retries flat.
         /// </summary>
         private const int ArmyBusyMarchErrorCode = 5043;
+        private const int MapSearchNoNodeErrorCode = 5047;
 
         /// <summary>
         /// Research ids that gate the steel and oil nodes: the game's
@@ -2095,7 +2099,10 @@ public sealed class BackendService : IDisposable
         private const string FarmMapSearchReplied = "Replied";
         // One outstanding search per resource keeps reply correlation safe; accepted marches release the entry for the next queue.
         private sealed record FarmMapSearchPending(uint Resource, uint Level, int SlotIndex, string Phase, ulong EntityId, long X, long Y, DateTime RequestedAtUtc);
-        private readonly Dictionary<uint, FarmMapSearchPending> _farmMapSearchPending = new();
+        // Keyed by the configured slot level (0 = auto); FarmMapSearchPending.Level is the level actually requested.
+        private readonly Dictionary<(uint Resource, uint Level), FarmMapSearchPending> _farmMapSearchPending = new();
+        // Auto-level step-down per slot, valid only for the castle level it was learned at.
+        private readonly Dictionary<int, (uint CastleLevel, uint Level)> _farmAutoSearchLevel = new();
         private int _farmLastSyncCollectNodeCount;
         private JsonObject _farmLastSyncKinds = new();
         private DateTime _farmWaitingMapSinceUtc = DateTime.MinValue;
@@ -2658,6 +2665,46 @@ public sealed class BackendService : IDisposable
                 roster = _troops.ToArray();
             }
 
+            PublishTroopRoster(roster);
+            _farmWake.Set();
+        }
+
+        /// <summary>
+        /// Adds troops that just left a barrack to the roster right away, so Auto Farm
+        /// can dispatch without waiting for the next army push. The server's next
+        /// 0x2711 snapshot replaces this list wholesale, so no double counting persists.
+        /// </summary>
+        private void AddCollectedTroops(uint armyId, ulong count)
+        {
+            if (armyId == 0 || count == 0)
+            {
+                _farmWake.Set();
+                return;
+            }
+
+            TroopRecord[] roster;
+            lock (_bountyLock)
+            {
+                var index = _troops.FindIndex(troop => troop.Id == armyId);
+                if (index >= 0)
+                {
+                    var existing = _troops[index];
+                    var total = existing.Count + Math.Min(ulong.MaxValue - existing.Count, count);
+                    _troops[index] = new TroopRecord { Id = existing.Id, Count = total };
+                }
+                else
+                {
+                    _troops.Add(new TroopRecord { Id = armyId, Count = count });
+                }
+                roster = _troops.ToArray();
+            }
+
+            PublishTroopRoster(roster);
+            _farmWake.Set();
+        }
+
+        private void PublishTroopRoster(TroopRecord[] roster)
+        {
             // The Auto Farm panel lists exactly these stacks, vehicles included.
             var rows = new JsonArray();
             foreach (var troop in roster)
@@ -2672,7 +2719,6 @@ public sealed class BackendService : IDisposable
             }
 
             _emit("army", Id, new JsonObject { ["troops"] = rows });
-            _farmWake.Set();
         }
 
         /// <summary>
@@ -3342,6 +3388,8 @@ public sealed class BackendService : IDisposable
                     ClearFarmOutcomeUnknownLocked(releasedSlot);
                     if (slotIndex < 0)
                         slotIndex = releasedSlot;
+                    // The released slot can dispatch its next march right away.
+                    _farmWake.Set();
                 }
             }
 
@@ -5284,7 +5332,7 @@ public sealed class BackendService : IDisposable
             {
                 _autoTrainCount = count;
                 _autoTrainEnabled = true;
-                _autoTrainMissingBarracksLogged = false;
+                ResetAutoTrainProgress();
                 _autoTrainNextCityRefreshAt = Monotonic.Now + 30;
                 foreach (var barrack in GetAutoTrainBarracks(city))
                     _autoTrainNextActionAt[barrack.Id] = Monotonic.Now;
@@ -5303,6 +5351,7 @@ public sealed class BackendService : IDisposable
             {
                 wasEnabled = _autoTrainEnabled;
                 _autoTrainEnabled = false;
+                ResetAutoTrainProgress();
             }
 
             if (report || wasEnabled)
@@ -5357,17 +5406,27 @@ public sealed class BackendService : IDisposable
             var barracks = GetAutoTrainBarracks(city);
             if (barracks.Count == 0)
             {
-                if (!_autoTrainMissingBarracksLogged)
-                {
-                    _autoTrainMissingBarracksLogged = true;
-                    Log("Automatic training is waiting for city data listing barrack buildings (types 1034-1037).", "warn");
-                }
+                SetAutoTrainStall("waiting_barracks",
+                    "Automatic training is waiting for barracks (types 1034-1037) to appear in city data; rechecking every 30 seconds.");
                 if (now >= _autoTrainNextCityRefreshAt)
                 {
                     RequestCityInfo(force: true);
                     _autoTrainNextCityRefreshAt = now + 30;
                 }
                 return;
+            }
+
+            bool barracksResumed;
+            lock (_autoTrainLock)
+            {
+                barracksResumed = _autoTrainStall?.Status == "waiting_barracks";
+                if (barracksResumed)
+                    _autoTrainStall = null;
+            }
+            if (barracksResumed)
+            {
+                Log("Automatic training resumed: barracks found in city data.");
+                EmitAutoTrainState(true, "started", "Barracks found; automatic troop training resumed.");
             }
 
             uint selectedBarrack = 0;
@@ -5413,7 +5472,7 @@ public sealed class BackendService : IDisposable
 
                     if (work?.WorkStatus is 3 or 4)
                     {
-                        _autoTrainNextActionAt[barrackId] = now + AutoTrainCheckIntervalSeconds;
+                        _autoTrainNextActionAt[barrackId] = now + AutoTrainRetryIntervalSeconds;
                         continue;
                     }
 
@@ -5448,9 +5507,10 @@ public sealed class BackendService : IDisposable
                 lock (_autoTrainLock)
                 {
                     _autoTrainCandidateIndexes[selectedBarrack] = 0;
-                    _autoTrainNextActionAt[selectedBarrack] = now + AutoTrainCheckIntervalSeconds;
+                    _autoTrainNextActionAt[selectedBarrack] = now + AutoTrainRetryIntervalSeconds;
                 }
-                Log($"Automatic training: no troop config is available for barrack {selectedBarrack}.", "warn");
+                SetAutoTrainStall("no_troop_config",
+                    $"Automatic training: no eligible troop tier is available for barrack {selectedBarrack}; rechecking in 90 seconds.");
                 return;
             }
 
@@ -5482,32 +5542,41 @@ public sealed class BackendService : IDisposable
             }
         }
 
+        private uint? AutoTrainBarracksLevel(uint barrackId)
+        {
+            lock (_cityGrowthLock)
+                return _citySnapshot?.Buildings.FirstOrDefault(item => item.Id == barrackId)?.Level;
+        }
+
+        // Caller must hold _autoTrainLock. A barracks upgrade raises the server limit, so the learned value is dropped.
+        private uint? GetAutoTrainCapacityLimit(uint barrackId)
+        {
+            if (!_autoTrainCapacityLimits.TryGetValue(barrackId, out var limit))
+                return null;
+            var level = AutoTrainBarracksLevel(barrackId);
+            if (level is null)
+                return null;
+            if (level == limit.BarracksLevel)
+                return limit.BatchCount;
+            _autoTrainCapacityLimits.Remove(barrackId);
+            return null;
+        }
+
         private IReadOnlyList<FarmTroopDefinition> AutoTrainCandidates(uint barrackId, uint troopType)
         {
             HashSet<uint> rejected;
-            uint preferredArmyId;
             lock (_autoTrainLock)
             {
                 rejected = _autoTrainRejectedArmyIds.TryGetValue(barrackId, out var rejectedIds)
                     ? new HashSet<uint>(rejectedIds)
                     : [];
-                preferredArmyId = _autoTrainChoices.GetValueOrDefault(barrackId)?.ArmyId ?? 0;
             }
 
-            var eligibleTroops = FarmCatalog.Troops
+            return FarmCatalog.Troops
                 .Where(troop => troop.Type == troopType && troop.Series == 1 && !rejected.Contains(troop.Id))
-                .ToArray();
-            var candidates = eligibleTroops
                 .GroupBy(troop => troop.Rank)
                 .Select(group => group.OrderBy(troop => troop.Id).First())
-                .ToList();
-            var preferredTroop = eligibleTroops.FirstOrDefault(troop => troop.Id == preferredArmyId);
-            if (preferredTroop is not null && candidates.All(troop => troop.Id != preferredTroop.Id))
-                candidates.Add(preferredTroop);
-            return candidates
-                .OrderBy(troop => troop.Id == preferredArmyId ? 0 : 1)
-                .ThenByDescending(troop => troop.Rank)
-                .ThenBy(troop => troop.Id)
+                .OrderByDescending(troop => troop.Rank)
                 .ToArray();
         }
 
@@ -5531,13 +5600,15 @@ public sealed class BackendService : IDisposable
                     lock (_cityGrowthLock)
                         headquartersLevel = _citySnapshot?.Buildings
                             .FirstOrDefault(building => building.Type == 1000)?.Level ?? 1;
-                    var troop = FarmCatalog.Troop(armyId);
                     var balances = player is null
                         ? null
                         : new CityResourceBalances(player.Food, player.Wood, player.Steel, player.Oil);
-                    if (troop is { TrainingCosts.Count: > 0 } && balances is not null)
+                    var exactBatch = balances is null
+                        ? null
+                        : FarmCatalog.MaximumAffordableTrainCount(armyId, balances);
+                    if (exactBatch is { } affordable)
                     {
-                        batchCount = FarmCatalog.MaximumAffordableTrainCount(armyId, balances);
+                        batchCount = affordable;
                     }
                     else
                     {
@@ -5548,9 +5619,9 @@ public sealed class BackendService : IDisposable
                     if (batchCount == 0)
                     {
                         lock (_autoTrainLock)
-                            _autoTrainNextActionAt[barrackId] = Monotonic.Now + AutoTrainCheckIntervalSeconds;
-                        Log($"Automatic training for barrack {barrackId} is waiting: current resources cannot afford troop {armyId}.", "info");
-                        EmitAutoTrainState(true, "waiting_resources", $"Not enough current resources for troop {armyId} in barrack {barrackId}.");
+                            _autoTrainNextActionAt[barrackId] = Monotonic.Now + AutoTrainRetryIntervalSeconds;
+                        SetAutoTrainStall("waiting_resources",
+                            $"Not enough current resources for troop {armyId} in barrack {barrackId}; rechecking in 90 seconds.");
                         return;
                     }
                 }
@@ -5559,6 +5630,8 @@ public sealed class BackendService : IDisposable
                 {
                     if (_autoTrainChoices.TryGetValue(barrackId, out var choice) && choice.ArmyId == armyId)
                         batchCount = Math.Min(batchCount, choice.BatchCount);
+                    if (GetAutoTrainCapacityLimit(barrackId) is { } capacityLimit)
+                        batchCount = Math.Min(batchCount, capacityLimit);
                 }
             }
 
@@ -5573,7 +5646,7 @@ public sealed class BackendService : IDisposable
             {
                 Log($"Could not build automatic {(collect ? "collection" : "training")} request: {exception.Message}", "warn");
                 lock (_autoTrainLock)
-                    _autoTrainNextActionAt[barrackId] = Monotonic.Now + AutoTrainCheckIntervalSeconds;
+                    _autoTrainNextActionAt[barrackId] = Monotonic.Now + AutoTrainRetryIntervalSeconds;
                 return;
             }
 
@@ -5581,6 +5654,7 @@ public sealed class BackendService : IDisposable
             {
                 if (!_autoTrainEnabled || _autoTrainPending is not null)
                     return;
+                _autoTrainStall = null;
                 _autoTrainPending = new AutoTrainPending(barrackId, collect, armyId, batchCount, Monotonic.Now);
             }
 
@@ -5619,7 +5693,7 @@ public sealed class BackendService : IDisposable
                     0 or 2 => now,
                     1 when work.EndTime > nowUnix => Math.Min(
                         now + AutoTrainCheckIntervalSeconds, now + work.EndTime - nowUnix),
-                    _ => now + AutoTrainCheckIntervalSeconds
+                    _ => now + AutoTrainRetryIntervalSeconds
                 };
             }
 
@@ -5645,6 +5719,7 @@ public sealed class BackendService : IDisposable
 
             AutoTrainPending? pending;
             var retryCollectionForBusyQueue = false;
+            TrainWorkRecord? collectedWork = null;
             lock (_autoTrainLock)
             {
                 pending = _autoTrainPending;
@@ -5655,6 +5730,7 @@ public sealed class BackendService : IDisposable
                 {
                     if (collect)
                     {
+                        collectedWork = _autoTrainWorks.GetValueOrDefault(pending.BarrackId);
                         _autoTrainWorks.Remove(pending.BarrackId);
                         _autoTrainAcceptedWork.Remove(pending.BarrackId);
                         _autoTrainCandidateIndexes[pending.BarrackId] = 0;
@@ -5663,11 +5739,11 @@ public sealed class BackendService : IDisposable
                     else
                     {
                         _autoTrainAcceptedWork.Add(pending.BarrackId);
-                        _autoTrainChoices[pending.BarrackId] = new AutoTrainChoice(pending.ArmyId, pending.BatchCount);
+                        _autoTrainChoices.Remove(pending.BarrackId);
                         if (_autoTrainRejectedArmyIds.TryGetValue(pending.BarrackId, out var rejectedArmyIds))
                             rejectedArmyIds.Remove(pending.ArmyId);
                         _autoTrainCandidateIndexes[pending.BarrackId] = 0;
-                        _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + AutoTrainCheckIntervalSeconds;
+                        _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + AutoTrainRetryIntervalSeconds;
                     }
                 }
                 else if (!collect && errorCode == 5819)
@@ -5675,9 +5751,10 @@ public sealed class BackendService : IDisposable
                     var reducedBatch = FarmCatalog.ReduceTrainBatchAfterCapacityRejection(pending.BatchCount);
                     _autoTrainChoices[pending.BarrackId] = new AutoTrainChoice(
                         pending.ArmyId, reducedBatch > 0 ? reducedBatch : pending.BatchCount);
-                    _autoTrainCandidateIndexes[pending.BarrackId] = 0;
+                    if (reducedBatch > 0 && AutoTrainBarracksLevel(pending.BarrackId) is { } barracksLevel)
+                        _autoTrainCapacityLimits[pending.BarrackId] = new AutoTrainCapacityLimit(barracksLevel, reducedBatch);
                     _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now +
-                        (reducedBatch > 0 ? 2 : AutoTrainCheckIntervalSeconds);
+                        (reducedBatch > 0 ? 2 : AutoTrainRetryIntervalSeconds);
                 }
                 else if (!collect && errorCode == 5820)
                 {
@@ -5708,7 +5785,7 @@ public sealed class BackendService : IDisposable
                 {
                     _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 60;
                 }
-                else if (errorCode is 5804 or 102)
+                else if (errorCode == 102 || (!collect && errorCode == 5804))
                 {
                     if (!_autoTrainRejectedArmyIds.TryGetValue(pending.BarrackId, out var rejectedArmyIds))
                         _autoTrainRejectedArmyIds[pending.BarrackId] = rejectedArmyIds = [];
@@ -5719,7 +5796,7 @@ public sealed class BackendService : IDisposable
                         pending.BarrackId, AutoTrainBarrackTroopType(pending.BarrackId));
                     _autoTrainCandidateIndexes[pending.BarrackId] = 0;
                     _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now +
-                        (candidates.Count > 0 ? 2 : AutoTrainCheckIntervalSeconds);
+                        (candidates.Count > 0 ? 2 : AutoTrainRetryIntervalSeconds);
                 }
                 else if (errorCode == 5814)
                 {
@@ -5728,42 +5805,58 @@ public sealed class BackendService : IDisposable
                     rejectedArmyIds.Add(pending.ArmyId);
                     if (_autoTrainChoices.GetValueOrDefault(pending.BarrackId)?.ArmyId == pending.ArmyId)
                         _autoTrainChoices.Remove(pending.BarrackId);
-                    var troopType = AutoTrainBarrackTroopType(pending.BarrackId);
-                    if (pending.ArmyId > 116 && troopType != 0)
+                    var lockedTroop = FarmCatalog.Troop(pending.ArmyId);
+                    if (lockedTroop is not null)
                     {
-                        foreach (var lockedTier in FarmCatalog.Troops.Where(troop =>
-                                     troop.Type == troopType && troop.Series == 1 && troop.Id > 116))
+                        foreach (var higherTier in FarmCatalog.Troops.Where(troop =>
+                                     troop.Type == lockedTroop.Type && troop.Series == lockedTroop.Series &&
+                                     troop.Rank >= lockedTroop.Rank))
                         {
-                            rejectedArmyIds.Add(lockedTier.Id);
+                            rejectedArmyIds.Add(higherTier.Id);
                         }
                     }
 
                     _autoTrainCandidateIndexes[pending.BarrackId] = 0;
+                    var troopType = AutoTrainBarrackTroopType(pending.BarrackId);
                     var availableLowerTier = troopType != 0 &&
                         AutoTrainCandidates(pending.BarrackId, troopType).Count > 0;
                     _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now +
-                        (availableLowerTier ? 2 : AutoTrainCheckIntervalSeconds);
+                        (availableLowerTier ? 2 : AutoTrainRetryIntervalSeconds);
                 }
                 else
                 {
-                    var next = _autoTrainCandidateIndexes.GetValueOrDefault(pending.BarrackId) + 1;
-                    var troopType = AutoTrainBarrackTroopType(pending.BarrackId);
-                    var candidates = AutoTrainCandidates(pending.BarrackId, troopType);
-                    if (next < candidates.Count)
+                    var reducedBatch = FarmCatalog.ReduceTrainBatchAfterCapacityRejection(pending.BatchCount);
+                    if (reducedBatch > 0)
                     {
-                        _autoTrainCandidateIndexes[pending.BarrackId] = next;
+                        _autoTrainChoices[pending.BarrackId] = new AutoTrainChoice(pending.ArmyId, reducedBatch);
                         _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 2;
                     }
                     else
                     {
-                        _autoTrainCandidateIndexes[pending.BarrackId] = 0;
-                        _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + AutoTrainCheckIntervalSeconds;
+                        var next = _autoTrainCandidateIndexes.GetValueOrDefault(pending.BarrackId) + 1;
+                        var troopType = AutoTrainBarrackTroopType(pending.BarrackId);
+                        var candidates = AutoTrainCandidates(pending.BarrackId, troopType);
+                        if (next < candidates.Count)
+                        {
+                            _autoTrainCandidateIndexes[pending.BarrackId] = next;
+                            _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 2;
+                        }
+                        else
+                        {
+                            _autoTrainCandidateIndexes[pending.BarrackId] = 0;
+                            _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + AutoTrainRetryIntervalSeconds;
+                        }
                     }
                 }
             }
 
             if (collect && errorCode == 0)
-                _farmWake.Set();
+            {
+                if (collectedWork is { } finished)
+                    AddCollectedTroops(finished.ArmyId, finished.Count);
+                else
+                    _farmWake.Set();
+            }
 
             if (errorCode != 0)
             {
@@ -5775,6 +5868,8 @@ public sealed class BackendService : IDisposable
                     else
                         Log($"Automatic training for barrack {pending.BarrackId}, troop {pending.ArmyId} was rejected with error 5819 even at batch 1; retaining that troop and batch limit until the next scheduled check.", "warn");
                 }
+                else if (!collect && errorCode == 5804)
+                    Log($"Automatic training for barrack {pending.BarrackId} rejected troop {pending.ArmyId} (error 5804); trying a lower available tier next.", "warn");
                 else if (!collect && errorCode == 5814)
                     Log($"Automatic training for barrack {pending.BarrackId} rejected a locked troop tier (error 5814); trying an available basic tier next.", "warn");
                 else if (!collect && errorCode == 102)
@@ -5799,6 +5894,28 @@ public sealed class BackendService : IDisposable
                 if (collect)
                     _workerWake.Set();
             }
+        }
+
+        // Caller must hold _autoTrainLock.
+        private void ResetAutoTrainProgress()
+        {
+            _autoTrainRejectedArmyIds.Clear();
+            _autoTrainChoices.Clear();
+            _autoTrainCandidateIndexes.Clear();
+            _autoTrainStall = null;
+        }
+
+        private void SetAutoTrainStall(string status, string message)
+        {
+            lock (_autoTrainLock)
+            {
+                if (_autoTrainStall == (status, message))
+                    return;
+                _autoTrainStall = (status, message);
+            }
+
+            Log(message, "warn");
+            EmitAutoTrainState(true, status, message);
         }
 
         private void EmitAutoTrainState(bool enabled, string status, string message) =>
@@ -10035,6 +10152,7 @@ public sealed class BackendService : IDisposable
                 _farmLastMapRequestUtc = DateTime.MinValue;
                 _farmLastMapRejectionUtc = DateTime.MinValue;
                 _farmMapSearchPending.Clear();
+                _farmAutoSearchLevel.Clear();
                 _farmMapSearchLastRequestUtc.Clear();
             }
 
@@ -12421,6 +12539,33 @@ public sealed class BackendService : IDisposable
                 Random.Shared.Next(HumanSimWaitMinSeconds, HumanSimWaitMaxSeconds + 1));
         }
 
+        // Auto (0) follows the castle level, clamped to the resource's node levels.
+        // This mirrors AutoFarmWindow.NodeLevelFor so the search matches what the UI shows.
+        private static uint ResolveFarmNodeLevel(AutoFarmSlotPayload slot, uint castleLevel)
+        {
+            var level = slot.NodeLevel > 0 ? slot.NodeLevel : castleLevel;
+            var highest = FarmCatalog.MaxNodeLevel(slot.Resource);
+            return highest == 0 ? level : Math.Clamp(level, 1u, highest);
+        }
+
+        // Called under _farmLock. The server echoes the requested SearchLevel; if that
+        // does not match, a resource with exactly one pending search is the only owner.
+        private (uint Resource, uint Level)? FindFarmMapSearchKeyLocked(uint resource, ulong replyLevel)
+        {
+            (uint Resource, uint Level)? sole = null;
+            var matches = 0;
+            foreach (var entry in _farmMapSearchPending)
+            {
+                if (entry.Key.Resource != resource)
+                    continue;
+                if (entry.Value.Level == replyLevel)
+                    return entry.Key;
+                sole = entry.Key;
+                matches++;
+            }
+            return matches == 1 ? sole : null;
+        }
+
         private void DispatchFarmSlot(GameClient game, AutoFarmSlotPayload slot)
         {
             WorldEntity? target;
@@ -12428,12 +12573,17 @@ public sealed class BackendService : IDisposable
             long castleY;
             ulong regionId;
             uint castleLevel;
+            uint nodeLevel;
             lock (_farmLock)
             {
                 castleX = _farmCastleX;
                 castleY = _farmCastleY;
                 regionId = _farmRegionId;
                 castleLevel = _farmPlan?.CastleLevel ?? 0;
+                nodeLevel = ResolveFarmNodeLevel(slot, castleLevel);
+                if (slot.NodeLevel == 0 && _farmAutoSearchLevel.TryGetValue(slot.Index, out var fallenLevel) &&
+                    fallenLevel.CastleLevel == castleLevel && fallenLevel.Level < nodeLevel)
+                    nodeLevel = fallenLevel.Level;
                 if (regionId == 0 || !_farmHasCastlePosition)
                     return;
                 var now = DateTime.UtcNow;
@@ -12511,7 +12661,7 @@ public sealed class BackendService : IDisposable
 
                 target = null;
                 var excludedNodeIds = _farmTargets.TargetedIds.ToHashSet();
-                if (_farmMapSearchPending.TryGetValue(slot.Resource, out var pendingSearch))
+                if (_farmMapSearchPending.TryGetValue((slot.Resource, slot.NodeLevel), out var pendingSearch))
                 {
                     if (pendingSearch.Phase == FarmMapSearchReplied && pendingSearch.SlotIndex == slot.Index)
                     {
@@ -12529,7 +12679,7 @@ public sealed class BackendService : IDisposable
                         }
                         else if (now - pendingSearch.RequestedAtUtc >= TimeSpan.FromSeconds(30))
                         {
-                            _farmMapSearchPending.Remove(slot.Resource);
+                            _farmMapSearchPending.Remove((slot.Resource, slot.NodeLevel));
                         }
                     }
                 }
@@ -12538,7 +12688,7 @@ public sealed class BackendService : IDisposable
                     target = FarmCatalog.NearestFreeNode(
                         _farmNodes.Values,
                         slot.Resource,
-                        level: 0,
+                        level: nodeLevel,
                         castleX,
                         castleY,
                         excludedNodeIds,
@@ -12551,43 +12701,40 @@ public sealed class BackendService : IDisposable
             {
                 var now = DateTime.UtcNow;
                 var sendMapSearch = false;
-                var requestedLevel = slot.NodeLevel;
+                var searchKey = (slot.Resource, slot.NodeLevel);
                 lock (_farmLock)
                 {
-                    if (_farmMapSearchPending.TryGetValue(slot.Resource, out var pending))
+                    if (_farmMapSearchPending.TryGetValue(searchKey, out var pending))
                     {
-                        requestedLevel = pending.Level;
                         if (pending.Phase == FarmMapSearchRequested &&
                             now - pending.RequestedAtUtc >= TimeSpan.FromSeconds(30))
                         {
-                            _farmMapSearchPending[slot.Resource] = pending with { RequestedAtUtc = now };
+                            _farmMapSearchPending[searchKey] = pending with { Level = nodeLevel, RequestedAtUtc = now };
                             sendMapSearch = true;
                         }
                         else if (pending.Phase == FarmMapSearchReplied &&
                                  pending.SlotIndex == slot.Index &&
                                  now - pending.RequestedAtUtc >= TimeSpan.FromSeconds(30))
                         {
-                            _farmMapSearchPending[slot.Resource] = new FarmMapSearchPending(
-                                slot.Resource, slot.NodeLevel, slot.Index,
+                            _farmMapSearchPending[searchKey] = new FarmMapSearchPending(
+                                slot.Resource, nodeLevel, slot.Index,
                                 FarmMapSearchRequested, 0, 0, 0, now);
-                            requestedLevel = slot.NodeLevel;
                             sendMapSearch = true;
                         }
                     }
                     else
                     {
-                        _farmMapSearchPending[slot.Resource] = new FarmMapSearchPending(
-                            slot.Resource, slot.NodeLevel, slot.Index,
+                        _farmMapSearchPending[searchKey] = new FarmMapSearchPending(
+                            slot.Resource, nodeLevel, slot.Index,
                             FarmMapSearchRequested, 0, 0, 0, now);
-                        requestedLevel = slot.NodeLevel;
                         sendMapSearch = true;
                     }
                 }
 
                 if (sendMapSearch)
                 {
-                    game.Send(Protocol.BuildMapSearchRequest(slot.Resource, requestedLevel, castleX, castleY));
-                    Log($"MapSearch request sent: slot={slot.Index + 1} type={slot.Resource} level={requestedLevel} position=({castleX},{castleY}).", "debug");
+                    game.Send(Protocol.BuildMapSearchRequest(slot.Resource, nodeLevel, castleX, castleY));
+                    Log($"MapSearch request sent: slot={slot.Index + 1} type={slot.Resource} level={nodeLevel} position=({castleX},{castleY}).", "debug");
                     EmitAutoFarmStatus("searching", slot,
                         detail: $"Waiting for a fresh map sync to confirm a free resource tile of type {slot.Resource}.");
                 }
@@ -12709,7 +12856,9 @@ public sealed class BackendService : IDisposable
             {
                 heroes = _heroes.ToArray();
                 troopsRoster = _troops.ToArray();
-                ownedVehicles = 0;
+                ownedVehicles = troopsRoster
+                    .Where(troop => troop.Id == slot.VehicleId)
+                    .Aggregate(0UL, (total, troop) => total + Math.Min(ulong.MaxValue - total, troop.Count));
             }
 
             lock (_cityGrowthLock)
@@ -12766,8 +12915,16 @@ public sealed class BackendService : IDisposable
             if (composition is null)
             {
                 if (ShouldReportFarmIssue(slot.Index))
+                {
+                    var freeHeroCount = heroes.Count(hero => hero.Id != 0 && hero.Level > 0 && !unavailableHeroes.Contains(hero.Id));
+                    var loadableStackCount = troopsRoster.Count(stack => stack.Id <= uint.MaxValue &&
+                        stack.Count > reservedTroops.GetValueOrDefault((uint)stack.Id));
+                    Log($"Slot {slot.Index + 1}: cannot form a march for resource {slot.Resource}: no free hero or load-capable troop stack " +
+                        $"(heroes free {freeHeroCount}/{heroes.Length}, troop stacks with free units {loadableStackCount}/{troopsRoster.Length}; " +
+                        "the rest are out on marches or unavailable, e.g. in the hospital).", "warn");
                     EmitAutoFarmStatus("waiting_formation", slot,
                         detail: "No available hero and load-capable troop stack can fill this resource march.");
+                }
                 return;
             }
 
@@ -12802,8 +12959,12 @@ public sealed class BackendService : IDisposable
                 if (stack.Count > available || stack.Count > uint.MaxValue)
                 {
                     if (ShouldReportFarmIssue(slot.Index))
+                    {
+                        Log($"Slot {slot.Index + 1}: troop {stack.TroopId} needs {stack.Count} but only {available} is free " +
+                            "(the rest is on marches or unavailable, e.g. in the hospital).", "warn");
                         EmitAutoFarmStatus("waiting_formation", slot,
                             detail: "The selected troop stacks are no longer available for this march.");
+                    }
                     return;
                 }
             }
@@ -12865,15 +13026,19 @@ public sealed class BackendService : IDisposable
                         var reservedVehicles = activeSlots
                             .Where(active => active.VehicleId == slot.VehicleId && active.VehicleId != active.TroopId)
                             .Aggregate(0UL, (total, active) => total + 1);
-                        if (ownedVehicles <= reservedVehicles)
+                        // A vehicle already loaded into a troop stack of another march is reserved too.
+                        reservedVehicles += Math.Min(ulong.MaxValue - reservedVehicles,
+                            reservedTroops.GetValueOrDefault(slot.VehicleId));
+                        if (ownedVehicles > reservedVehicles)
                         {
-                            if (ShouldReportFarmIssue(slot.Index))
-                                EmitAutoFarmStatus("waiting_formation", slot);
-                            return;
+                            troops.Add((slot.VehicleId, 1));
+                            effectiveVehicleId = slot.VehicleId;
                         }
-
-                        troops.Add((slot.VehicleId, 1));
-                        effectiveVehicleId = slot.VehicleId;
+                        else if (ShouldReportFarmIssue(slot.Index))
+                        {
+                            // Not a hard stop: the march goes out with regular troops only.
+                            Log($"Slot {slot.Index + 1}: no spare vehicle {slot.VehicleId} (owned {ownedVehicles}, reserved {reservedVehicles}); marching with regular troops only.", "warn");
+                        }
                     }
                 }
                 else if (ShouldReportFarmIssue(slot.Index))
@@ -12940,6 +13105,18 @@ public sealed class BackendService : IDisposable
                     if (discarded > 0)
                         Log($"Discarding {discarded} stale create-march {(discarded == 1 ? "reply" : "replies")} before dispatching slot {slot.Index + 1}.", "warn");
 
+                    var marchHero1Name = FarmNameBook.Hero(hero1.Id) ?? "?";
+                    var marchHero2Detail = hero2 is null
+                        ? "none"
+                        : $"{FarmNameBook.Hero(hero2.Id) ?? "?"} (id {hero2.Id}, level {hero2.Level})";
+                    var marchTroopDetail = string.Join(", ", troopStacks.Select(stack =>
+                        $"{FarmNameBook.Troop(stack.TroopId) ?? stack.TroopId.ToString()} x{stack.Count}"));
+                    var marchVehicleDetail = effectiveVehicleId == 0
+                        ? "none"
+                        : specialVehicleId != 0 ? $"special {effectiveVehicleId}" : effectiveVehicleId.ToString();
+                    Log($"Slot {slot.Index + 1}: sending CreateMarch (0x278E) to node {target.EntityId} at ({target.X},{target.Y}), " +
+                        $"node level {dispatchedLevel}; hero1 {marchHero1Name} (id {hero1.Id}, level {hero1.Level}); " +
+                        $"hero2 {marchHero2Detail}; troops {marchTroopDetail}; vehicle {marchVehicleDetail}.", "info");
                     game.Send(request);
                     // The server's create-march reply can legitimately lag:
                     // a dispatch sent while the previous march was still
@@ -12984,11 +13161,16 @@ public sealed class BackendService : IDisposable
                         // same node and troops are accepted once the army is home. Excluding the
                         // node on them would farm further and further out while every nearby farm
                         // still holds stock, so the node stays a candidate and the slot retries on
-                        // a flat 25 s instead of growing a ladder. Any other code is treated as
-                        // MapSearch refreshes the candidate on the next attempt; node loss or rejection is not retained.
+                        // a flat 25 s instead of growing a ladder. Any other code means the server
+                        // refused the node itself, so it is marked occupied in the cache (see below).
                         var heroBusy = reply.ErrorCode == HeroBusyMarchErrorCode;
                         var armyBusy = reply.ErrorCode == ArmyBusyMarchErrorCode;
-                        var secondHeroRejected = reply.ErrorCode == 5607 && dispatchedSlot.Hero2 != 0;
+                        // 5602 (hero not owned / not eligible to gather) names no hero. With two
+                        // heroes it is handled like 5607: the march retries with the commander
+                        // alone. With one hero the leader is excluded for 5 minutes instead.
+                        var heroNotOwned = reply.ErrorCode == HeroNotOwnedErrorCode;
+                        var secondHeroRejected = (reply.ErrorCode == 5607 || heroNotOwned) && dispatchedSlot.Hero2 != 0;
+                        var leaderRejected = heroNotOwned && dispatchedSlot.Hero2 == 0 && dispatchedSlot.Hero1 != 0 && slot.Hero1 == 0;
                         var busyArmy = heroBusy || armyBusy;
                         // 16605 (vehicle equip error) / 16620 (vehicle not open):
                         // the configured vehicle cannot be equipped by this
@@ -12996,7 +13178,8 @@ public sealed class BackendService : IDisposable
                         // vehicle for this slot and retry right away without it
                         // instead of backing off on a march that can never pass.
                         var vehicleEquip = IsVehicleEquipRejection(reply.ErrorCode, slot.VehicleId);
-                        var classKey = secondHeroRejected ? "second_hero_rejected"
+                        var classKey = heroNotOwned ? "hero_not_owned"
+                            : secondHeroRejected ? "second_hero_rejected"
                             : heroBusy ? "hero_busy"
                             : armyBusy ? "army_busy"
                             : vehicleEquip ? "vehicle_equip"
@@ -13024,14 +13207,30 @@ public sealed class BackendService : IDisposable
                             }
                             if (armyBusy && slot.TroopId == 0 && dispatchedSlot.TroopId != 0)
                                 _farmRejectedTroopsUntilUtc[dispatchedSlot.TroopId] = rejectedFormationUntil;
+                            if (leaderRejected)
+                                _farmRejectedHeroesUntilUtc[dispatchedSlot.Hero1] = rejectedFormationUntil;
+                            // Occupied state keeps the next slot off this node until a fresh sighting or TTL eviction.
+                            // Hero rejections (5602) say nothing about the node, so they never mark it occupied.
+                            if (!busyArmy && !vehicleEquip && !heroNotOwned && _farmNodes.Contains(target.EntityId))
+                            {
+                                _farmNodes.InsertOrMerge(new WorldEntity
+                                {
+                                    Kind = Protocol.CollectEntityKind,
+                                    EntityId = target.EntityId,
+                                    HasOccupancyState = true,
+                                    IsOccupied = true,
+                                }, DateTime.UtcNow);
+                            }
                             var delay = _farmTargets.NoteRejectedDispatch(slot.Index, farmTarget,
                                 classKey, DateTime.UtcNow,
                                 heroBusy ? FarmTargetLedger.HeroBusyRetryFloor : null,
-                                vehicleEquip || secondHeroRejected ? TimeSpan.FromSeconds(2)
+                                vehicleEquip || secondHeroRejected || leaderRejected ? TimeSpan.FromSeconds(2)
                                     : armyBusy ? TimeSpan.FromSeconds(25) : null);
                             var classes = _farmTargets.ServerErrorClasses(slot.Index);
                             detail = secondHeroRejected
-                                ? $"The server rejected the two-hero formation (error 5607); retrying with the selected commander only in {(int)delay.TotalSeconds}s."
+                                ? $"The server rejected the two-hero formation (error {reply.ErrorCode}); retrying with the selected commander only in {(int)delay.TotalSeconds}s."
+                                : leaderRejected
+                                ? $"The server rejected this slot's commander (error {reply.ErrorCode}); the next march uses another hero in {(int)delay.TotalSeconds}s."
                                 : heroBusy
                                 ? $"One of this slot's heroes is already leading another march; recall it or pick a different hero. Retry in {(int)delay.TotalSeconds}s."
                                 : armyBusy
@@ -13056,10 +13255,10 @@ public sealed class BackendService : IDisposable
                         _farmMarchCompositions[slot.Index] = dispatchedSlot;
                         _farmLastIssueUtc.Remove(slot.Index);
                         _farmHumanSimDispatchAt.Remove(slot.Index);
-                        if (_farmMapSearchPending.TryGetValue(slot.Resource, out var pending) &&
+                        if (_farmMapSearchPending.TryGetValue((slot.Resource, slot.NodeLevel), out var pending) &&
                             pending.EntityId == target.EntityId)
                         {
-                            _farmMapSearchPending.Remove(slot.Resource);
+                            _farmMapSearchPending.Remove((slot.Resource, slot.NodeLevel));
                         }
                         if (dispatchedSlot.Hero1 != 0)
                             _farmRejectedHeroesUntilUtc.Remove(dispatchedSlot.Hero1);
@@ -15880,38 +16079,35 @@ public sealed class BackendService : IDisposable
                         {
                             var resourceType = (uint)reply.SearchType;
                             var slotNumber = 0;
+                            var descended = false;
                             lock (_farmLock)
                             {
-                                if (_farmMapSearchPending.TryGetValue(resourceType, out var failedPending))
+                                // A manual level is searched strictly and retried after the 30 s backoff.
+                                // Auto (key level 0) steps down one level at once on 'no node at this level'.
+                                if (FindFarmMapSearchKeyLocked(resourceType, reply.SearchLevel) is { } failedKey &&
+                                    _farmMapSearchPending.TryGetValue(failedKey, out var failedPending))
                                 {
                                     slotNumber = failedPending.SlotIndex + 1;
-                                    // Descend only for this pending attempt. The
-                                    // configured slot level remains unchanged.
-                                    var nextLevel = failedPending.Level > 1
-                                        ? failedPending.Level - 1
-                                        : failedPending.Level == 1 ? 0u : 0u;
-                                    if (nextLevel != failedPending.Level)
+                                    if (reply.ErrorCode == MapSearchNoNodeErrorCode && failedKey.Level == 0 && failedPending.Level > 1)
                                     {
-                                        _farmMapSearchPending[resourceType] = failedPending with
+                                        _farmAutoSearchLevel[failedPending.SlotIndex] = (_farmPlan?.CastleLevel ?? 0, failedPending.Level - 1);
+                                        _farmMapSearchPending.Remove(failedKey);
+                                        descended = true;
+                                    }
+                                    else
+                                    {
+                                        _farmMapSearchPending[failedKey] = failedPending with
                                         {
-                                            Level = nextLevel,
                                             Phase = FarmMapSearchRequested,
                                             EntityId = 0,
                                             X = 0,
                                             Y = 0,
-                                            RequestedAtUtc = DateTime.UtcNow.AddSeconds(-30)
+                                            RequestedAtUtc = DateTime.UtcNow
                                         };
-                                    }
-                                    else
-                                    {
-                                        _farmMapSearchPending.Remove(resourceType);
                                     }
                                 }
                             }
                             var attemptedLevel = reply.SearchLevel;
-                            var remainingLevel = attemptedLevel > 1
-                                ? attemptedLevel - 1
-                                : 0u;
                             var resourceLabel = resourceType switch
                             {
                                 FarmCatalog.FoodType => "FOOD",
@@ -15920,7 +16116,10 @@ public sealed class BackendService : IDisposable
                                 FarmCatalog.OilType => "OIL",
                                 _ => "UNKNOWN"
                             };
-                            Log($"Slot {slotNumber}: MapSearch failed: type={resourceLabel} level={attemptedLevel} error={reply.ErrorCode}; retrying level={remainingLevel}.", "warn");
+                            if (descended)
+                                Log($"Slot {slotNumber}: no node at auto level {attemptedLevel} (type={resourceLabel}); searching level {attemptedLevel - 1} now.", "warn");
+                            else
+                                Log($"Slot {slotNumber}: MapSearch failed: type={resourceLabel} level={attemptedLevel} error={reply.ErrorCode}; no node at this level, retrying in 30 s.", "warn");
                             _farmWake.Set();
                             break;
                         }
@@ -15943,23 +16142,29 @@ public sealed class BackendService : IDisposable
                                 {
                                     Log($"Ignoring MapSearch reply type={resourceType}: technology {requiredTech} is not unlocked.", "warn");
                                     lock (_farmLock)
-                                        _farmMapSearchPending.Remove(resourceType);
+                                    {
+                                        if (FindFarmMapSearchKeyLocked(resourceType, reply.SearchLevel) is { } techKey)
+                                            _farmMapSearchPending.Remove(techKey);
+                                    }
                                     break;
                                 }
                             }
                             lock (_farmLock)
                             {
-                                if (_farmMapSearchPending.TryGetValue(resourceType, out var pending))
+                                FarmMapSearchPending? pending = null;
+                                if (FindFarmMapSearchKeyLocked(resourceType, reply.SearchLevel) is { } replyKey &&
+                                    _farmMapSearchPending.TryGetValue(replyKey, out var matchedPending))
                                 {
-                                    _farmMapSearchPending[resourceType] = new FarmMapSearchPending(
+                                    pending = matchedPending;
+                                    _farmMapSearchPending[replyKey] = new FarmMapSearchPending(
                                         resourceType,
-                                        pending.Level,
-                                        pending.SlotIndex,
+                                        matchedPending.Level,
+                                        matchedPending.SlotIndex,
                                         FarmMapSearchReplied,
                                         reply.EntityId,
                                         reply.X,
                                         reply.Y,
-                                        pending.RequestedAtUtc);
+                                        matchedPending.RequestedAtUtc);
                                 }
 
                                 uint? configId = pending?.Level == 0
@@ -17098,6 +17303,7 @@ public sealed class BackendService : IDisposable
                 _farmLastMapSearchReplyDump = string.Empty;
                 _farmMapSearchLastRequestUtc.Clear();
                 _farmMapSearchPending.Clear();
+                _farmAutoSearchLevel.Clear();
                 _farmNodes.Clear();
                 // D1: a reconnect invalidates every confirmed march from the
                 // previous session. Targets that are not seen again at the node
@@ -17359,8 +17565,9 @@ public sealed class BackendService : IDisposable
                 _autoTrainCandidateIndexes.Clear();
                 _autoTrainRejectedArmyIds.Clear();
                 _autoTrainChoices.Clear();
+                _autoTrainCapacityLimits.Clear();
                 _autoTrainAcceptedWork.Clear();
-                _autoTrainMissingBarracksLogged = false;
+                _autoTrainStall = null;
                 _autoTrainNextCityRefreshAt = 0;
                 _autoTrainPending = null;
             }
@@ -17501,6 +17708,7 @@ public sealed class BackendService : IDisposable
                 _farmLastMapSearchReplyDump = string.Empty;
                 _farmMapSearchLastRequestUtc.Clear();
                 _farmMapSearchPending.Clear();
+                _farmAutoSearchLevel.Clear();
                 _farmNodes.Clear();
                 _farmHasCastlePosition = false;
                 // D1: drop every target of the dead session so stale confirmed

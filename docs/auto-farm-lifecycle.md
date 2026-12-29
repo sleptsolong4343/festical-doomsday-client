@@ -189,7 +189,7 @@ Heroes without an image use the fallback avatar.
    plus a dispatch gate), so two slots can never consume each other's replies.
 5. `0x2798` with field 99 != 0 is a **failed** refresh: dispatch never happens on
    stale data; the worker keeps `waiting_map` and retries.
-6. Nodes carry `LastSeenUtc`; anything not refreshed for 10 minutes is evicted. Nodes
+6. Nodes carry `LastSeenUtc`; anything not refreshed for 3 minutes is evicted. Nodes
    that vanish must not pin a slot — a targeting slot discovers the eviction and takes
    the conclusive "gone" path.
 7. Merge rule for `0x298D` deltas (single rule, in `WorldEntity.MergeNodeUpdate`):
@@ -209,9 +209,22 @@ Heroes without an image use the fallback avatar.
 
 ## Exclusions
 
-Nodes are not excluded after loss, return, suspect rejection, or busy-army
-rejection. A live target assignment prevents two active marches from taking the
-same tile. A fresh, explicitly free cache node may be reused directly; MapSearch is
+Nodes are not excluded after loss, return, or busy-army rejection (5017/5043),
+vehicle-equip rejection, or hero rejection (5607/5602). Any other `0x278F`
+rejection marks the node occupied in the cache, so the next slot picks another
+node until a fresh occupancy sighting or TTL eviction.
+
+Error **5602** on `0x278F` is treated as a hero rejection, not a node rejection.
+A two-hero formation falls back to the selected commander alone (like 5607). A
+one-hero formation excludes that commander for 5 minutes so another hero is
+planned. When no profile gatherer is free for the second slot, the planner takes
+any other free hero (unless the second slot is reserved for another march leader).
+Barrack collections add the collected troops to the local roster immediately, and a
+march return wakes the farm loop so the freed slot can dispatch without waiting for
+the next army push. The "cannot form a march" warning reports how many heroes and
+troop stacks are free. Every march send is logged with the node, node level, hero ids and
+levels, troops and vehicle before `0x278E` goes out. A live target assignment
+prevents two active marches from taking the same tile. A fresh, explicitly free cache node may be reused directly; MapSearch is
 used when no such node is available. Server busy-army rejections (5017/5043) only
 cool down the rejected automatic formation and never poison a node.
 
@@ -221,7 +234,7 @@ Target acquisition first checks the node cache, then uses `0x28FE`/`0x28FF` only
 when no suitable cached node is available:
 
 1. A cached node and its explicit occupancy observation must both be fresh
-   (within the 10-minute node TTL), match the selected resource, report free, and
+   (within the 3-minute node TTL), match the selected resource, report free, and
    not be depleted or already targeted by another live march. Unrelated entity
    updates do not refresh occupancy evidence; unknown or stale occupancy is never
    treated as free.
@@ -230,14 +243,17 @@ when no suitable cached node is available:
    supplies a candidate entity id and position, but has no occupancy field; it is
    inserted as occupancy-unknown and cannot be dispatched until a fresh entity
    sync confirms it free.
-3. A reply with `ErrorCode != 0` is negative for the requested level. The pending
-   attempt decrements that level and searches again. The ladder is
-   `7 → 6 → 5 → 4 → 3 → 2 → 1 → 0`; `0` means automatic level selection. The
-   configured slot level is not changed during fallback.
-4. At level `0`, the server can return any compatible node level. The slot reports
-   the real returned level after the entity is confirmed by cache data.
-5. If level `0` is also rejected, the pending search is cleared; the worker retries
-   later. A stale or occupancy-unknown candidate is never dispatched.
+3. A reply with `ErrorCode != 0` is negative for the requested level. Auto (configured
+   level `0`): on error `5047` (no node at this level) the slot's auto level steps down
+   by one (`7 → 6 → … → 1`) and the next search is sent at once. The stepped-down level
+   is kept per slot for the same castle level and cleared on castle level change, plan
+   restart, or reconnect. At level `1` a failed search keeps the 30 s backoff. A manual
+   level never steps down: it is searched strictly and retried after the 30 s backoff.
+   The configured slot level is never changed.
+4. Auto sends the castle-derived level (clamped to the resource's node levels), so the
+   reply's `SearchLevel` names the level that was searched.
+5. A rejected search at level `1` keeps the 30 s backoff. A stale or occupancy-unknown
+   candidate is never dispatched.
 
 Only one pending MapSearch entry exists per resource type to keep reply correlation
 safe:

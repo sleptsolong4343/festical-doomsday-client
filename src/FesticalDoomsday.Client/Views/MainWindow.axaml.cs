@@ -1296,6 +1296,9 @@ public partial class MainWindow : Window
     private IReadOnlyList<AccountSession> GetSelectedAccounts() =>
         _accounts.Where(account => account.IsSelected).ToArray();
 
+    private IReadOnlyList<AccountSession> GetAutoTrainingTargets() =>
+        GetSelectedOrAllAccounts().Where(account => account.IsConnected).ToArray();
+
     private void UpdateAccountCards()
     {
         RefreshAllianceFilters();
@@ -1690,9 +1693,10 @@ public partial class MainWindow : Window
 
         var selectedAccounts = GetSelectedAccounts();
         SelectionMenuItem.IsEnabled = selectedAccounts.Count > 0;
+        var autoTrainingTargets = GetAutoTrainingTargets();
         AutoTrainingButton.Content = Localizer.Instance[
-            _autoTrainingEnabled ? "AutoTrainingOn" : "AutoTrainingStart"];
-        AutoTrainingButton.IsEnabled = _accounts.Count > 0 && !busy;
+            autoTrainingTargets.Any(account => account.AutoTrainingEnabled) ? "AutoTrainingOn" : "AutoTrainingStart"];
+        AutoTrainingButton.IsEnabled = autoTrainingTargets.Count > 0 && !busy;
         var hasConnectedSelectedAccount = selectedAccounts
             .Any(account => account.IsConnected);
         JoinSelectedMenuItem.IsEnabled = hasConnectedSelectedAccount && !busy;
@@ -1964,10 +1968,14 @@ public partial class MainWindow : Window
 
     private void AutoTraining_Click(object? sender, RoutedEventArgs e)
     {
-        _autoTrainingEnabled = !_autoTrainingEnabled;
+        var targets = GetAutoTrainingTargets();
+        if (targets.Count == 0)
+            return;
+
+        _autoTrainingEnabled = !targets.Any(account => account.AutoTrainingEnabled);
         var action = _autoTrainingEnabled ? "training_start" : "training_stop";
         var sent = 0;
-        foreach (var account in _accounts.Where(account => account.IsConnected))
+        foreach (var account in targets)
         {
             if (TrySendToBackend(account, new
                 {
@@ -3539,6 +3547,7 @@ public partial class MainWindow : Window
                     if (trainingMessage.Length > 0)
                         AddLog(prefix + trainingMessage,
                             trainingStatus is "rejected" or "error" or "disconnected" ? "warn" : "info");
+                    UpdateControls();
                     break;
                 }
                 case "refinery_state":

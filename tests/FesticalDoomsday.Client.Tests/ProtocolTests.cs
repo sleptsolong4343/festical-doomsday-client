@@ -663,6 +663,9 @@ public class ProtocolTests
 
         Assert.Equal(100UL, balances.Get(CityResourceBalances.BaseResourceType, 3));
         Assert.Equal(0UL, balances.Get(2, 3));
+        Assert.False(balances.TryGet(2, 3, out _));
+        Assert.True(balances.TryGet(CityResourceBalances.BaseResourceType, 4, out var wood));
+        Assert.Equal(200UL, wood);
     }
 
     [Fact]

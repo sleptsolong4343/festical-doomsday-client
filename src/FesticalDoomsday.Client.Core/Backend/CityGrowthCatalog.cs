@@ -148,14 +148,25 @@ public sealed record CityResourceBalances(ulong Food, ulong Wood, ulong Steel, u
     public const uint BaseResourceType = 1;
 
     public ulong Get(uint type, uint id) =>
-        type != BaseResourceType ? 0 : id switch
+        TryGet(type, id, out var amount) ? amount : 0;
+
+    public bool TryGet(uint type, uint id, out ulong amount)
     {
-        2 => Oil,
-        3 => Food,
-        4 => Wood,
-        5 => Steel,
-        _ => 0
-    };
+        if (type != BaseResourceType)
+        {
+            amount = 0;
+            return false;
+        }
+
+        switch (id)
+        {
+            case 2: amount = Oil; return true;
+            case 3: amount = Food; return true;
+            case 4: amount = Wood; return true;
+            case 5: amount = Steel; return true;
+            default: amount = 0; return false;
+        }
+    }
 }
 
 public sealed record CityResourceDeficit(uint ResourceType, uint ResourceId, ulong Required, ulong Available);

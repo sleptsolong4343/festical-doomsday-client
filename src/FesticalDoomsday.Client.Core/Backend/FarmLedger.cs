@@ -710,7 +710,7 @@ public sealed class FarmNodeCache
 {
     private readonly Dictionary<ulong, WorldEntity> _nodes = new();
 
-    public FarmNodeCache(TimeSpan? nodeTtl = null) => NodeTtl = nodeTtl ?? TimeSpan.FromMinutes(10);
+    public FarmNodeCache(TimeSpan? nodeTtl = null) => NodeTtl = nodeTtl ?? TimeSpan.FromMinutes(3);
 
     public TimeSpan NodeTtl { get; }
 

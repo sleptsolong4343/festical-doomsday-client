@@ -119,7 +119,8 @@ public static class AutoFarmCompositionPlanner
             {
                 var assistant = availableGatherers
                     .FirstOrDefault(candidate => selectedHeroes.All(selected => selected.Id != candidate.Id));
-                if (assistant is null && availableGatherers.Length == 0)
+                // Gatherers first; any other free hero once no gatherer is left.
+                if (assistant is null)
                     assistant = fallbackHeroes.FirstOrDefault(candidate => selectedHeroes.All(selected => selected.Id != candidate.Id));
                 if (assistant is not null && !reserveGatherersForOtherMarchLeaders)
                     selectedHeroes.Add(assistant);

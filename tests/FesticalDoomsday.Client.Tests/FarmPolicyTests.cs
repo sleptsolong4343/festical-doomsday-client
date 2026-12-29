@@ -115,12 +115,21 @@ public class FarmPolicyTests
     [Fact]
     public void AutoTrainingBatch_DoesNotGuessWhenCostsAreMissingOrResourcesAreUnsupported()
     {
-        Assert.Equal(0u, FarmCatalog.MaximumAffordableTrainCount(
+        Assert.Null(FarmCatalog.MaximumAffordableTrainCount(
             Array.Empty<FarmTrainingResourceCost>(),
             new CityResourceBalances(Food: 100, Wood: 100, Steel: 100, Oil: 100)));
-        Assert.Equal(0u, FarmCatalog.MaximumAffordableTrainCount(
+        Assert.Null(FarmCatalog.MaximumAffordableTrainCount(
             new[] { new FarmTrainingResourceCost(99, 1, 1) },
             new CityResourceBalances(Food: 100, Wood: 100, Steel: 100, Oil: 100)));
+    }
+
+    [Fact]
+    public void AutoTrainingBatch_ReturnsZeroWhenPricedButUnaffordable()
+    {
+        var costs = new[] { new FarmTrainingResourceCost(CityResourceBalances.BaseResourceType, 3, 500) };
+
+        Assert.Equal(0u, FarmCatalog.MaximumAffordableTrainCount(
+            costs, new CityResourceBalances(Food: 100, Wood: 0, Steel: 0, Oil: 0)));
     }
 
     [Fact]
@@ -130,6 +139,8 @@ public class FarmPolicyTests
         Assert.Equal(500u, FarmCatalog.EstimatedTrainBatchCount(30, null));
         Assert.Equal(75u, FarmCatalog.EstimatedTrainBatchCount(20,
             new CityResourceBalances(Food: 25_000, Wood: 25_000, Steel: 25_000, Oil: 0)));
+        Assert.Equal(1u, FarmCatalog.EstimatedTrainBatchCount(20,
+            new CityResourceBalances(Food: 500, Wood: 0, Steel: 0, Oil: 0)));
         Assert.Equal(0u, FarmCatalog.EstimatedTrainBatchCount(20,
             new CityResourceBalances(Food: 0, Wood: 0, Steel: 0, Oil: 0)));
     }

@@ -314,8 +314,9 @@ public partial class MainWindow : Window
         AutoRefineryButton.IsEnabled = _accounts.Count > 0 && !IsBusy;
         StartAutoFarmButton.Content = Localizer.Instance[_autoFarmEnabled ? "StartAutoFarmOn" : "StartAutoFarm"];
         StartAutoFarmButton.IsEnabled = _accounts.Count > 0 && !IsBusy;
-        AutoTrainingButton.Content = Localizer.Instance[_autoTrainingEnabled ? "AutoTrainingOn" : "AutoTrainingStart"];
-        AutoTrainingButton.IsEnabled = _accounts.Count > 0 && !IsBusy;
+        var autoTrainingTargets = _accounts.Where(account => account.IsConnected).ToArray();
+        AutoTrainingButton.Content = Localizer.Instance[autoTrainingTargets.Any(account => account.AutoTrainingEnabled) ? "AutoTrainingOn" : "AutoTrainingStart"];
+        AutoTrainingButton.IsEnabled = autoTrainingTargets.Length > 0 && !IsBusy;
         AccountCards.IsEnabled = !(_bulkConnect || _disconnecting || _guildAction);
         StatusLine.Text = _statusMessage.Length > 0 ? _statusMessage : _accounts.Count == 0
             ? Localizer.Instance.Format("TextAddAccountJsonFilesHint")
@@ -2146,6 +2147,7 @@ public partial class MainWindow : Window
                     if (!string.IsNullOrWhiteSpace(trainingMessage))
                         AddLog(prefix + trainingMessage,
                             trainingStatus is "rejected" or "error" or "disconnected" ? "warn" : "info");
+                    RefreshUi();
                     break;
                 }
                 case "city_growth_state":
@@ -2589,12 +2591,13 @@ public partial class MainWindow : Window
 
     private void AutoTraining_Click(object sender, RoutedEventArgs e)
     {
-        if (_accounts.Count == 0)
+        var targets = _accounts.Where(account => account.IsConnected).ToArray();
+        if (targets.Length == 0)
             return;
 
-        _autoTrainingEnabled = !_autoTrainingEnabled;
+        _autoTrainingEnabled = !targets.Any(account => account.AutoTrainingEnabled);
         var sent = 0;
-        foreach (var account in _accounts.Where(account => account.IsConnected))
+        foreach (var account in targets)
         {
             var action = _autoTrainingEnabled ? "training_start" : "training_stop";
             if (Send(account, new

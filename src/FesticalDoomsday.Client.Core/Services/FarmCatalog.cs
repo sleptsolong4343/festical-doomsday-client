@@ -206,22 +206,26 @@ public static class FarmCatalog
 
     public static FarmHeroDefinition? Hero(uint id) => HeroById.GetValueOrDefault(id);
 
-    public static uint MaximumAffordableTrainCount(uint troopId, CityResourceBalances resources) =>
+    /// <returns>
+    /// Null when the troop's cost is unknown or uses an unsupported resource type;
+    /// otherwise the affordable count, which is 0 when resources are insufficient.
+    /// </returns>
+    public static uint? MaximumAffordableTrainCount(uint troopId, CityResourceBalances resources) =>
         MaximumAffordableTrainCount(Troop(troopId)?.TrainingCosts, resources);
 
-    public static uint MaximumAffordableTrainCount(
+    public static uint? MaximumAffordableTrainCount(
         IReadOnlyList<FarmTrainingResourceCost>? costs,
         CityResourceBalances resources)
     {
         if (costs is not { Count: > 0 })
-            return 0;
+            return null;
 
         ulong maximum = uint.MaxValue;
         foreach (var cost in costs)
         {
-            if (cost.Amount == 0)
-                return 0;
-            maximum = Math.Min(maximum, resources.Get(cost.Type, cost.Id) / cost.Amount);
+            if (cost.Amount == 0 || !resources.TryGet(cost.Type, cost.Id, out var available))
+                return null;
+            maximum = Math.Min(maximum, available / cost.Amount);
         }
 
         return (uint)maximum;
@@ -234,13 +238,16 @@ public static class FarmCatalog
         if (resources is null)
             return capacity;
 
-        // Unknown legacy troop costs cannot be exactly priced; use a conservative
-        // aggregate resource budget while still respecting the HQ-based batch cap.
+        // Troop costs are unknown here, so size the batch from the aggregate stock.
+        // Any non-empty stock allows at least one unit; the server rejects overspending.
         var balance = resources.Food;
         balance = SaturatingAdd(balance, resources.Wood);
         balance = SaturatingAdd(balance, resources.Steel);
         balance = SaturatingAdd(balance, resources.Oil);
-        return (uint)Math.Min(capacity, balance / 1_000);
+        if (balance == 0)
+            return 0;
+
+        return (uint)Math.Clamp(balance / 1_000, 1ul, capacity);
     }
 
     public static uint ReduceTrainBatchAfterCapacityRejection(uint currentBatch) =>
