@@ -159,6 +159,15 @@ public sealed record ShelterStepReply(uint Id, int ErrorCode);
 
 public sealed record ChessBoardCell(uint CellId, IReadOnlyList<uint> CompletedFunctionIds);
 
+/// <summary>A gift box lying on the shelter chessboard.</summary>
+public sealed record ChessBoardBox(uint BoxId, uint BoxType, uint ZoneId, uint RewardId);
+
+/// <summary>Reply of a box claim: the box, what it paid out and the server error code.</summary>
+public sealed record ChessBoardBoxClaimResult(uint BoxId, IReadOnlyList<ResourceGrant> Resources, int ErrorCode);
+
+/// <summary>The rebuilt ruins: ids of the city buildings that are no longer broken.</summary>
+public sealed record CityRebuildingList(IReadOnlyList<ulong> BuildingIds, int ErrorCode);
+
 /// <summary>Cleared KS battle stages and the last formation (position to hero id).</summary>
 public sealed record KsBattleStageInfo(
     int ErrorCode, IReadOnlyList<uint> ClearedStages, IReadOnlyDictionary<uint, uint> LastFormation);
@@ -239,6 +248,10 @@ public sealed record CityBuildWorkInfo(
 public sealed class CityInfoSnapshot
 {
     public IReadOnlyList<CityBuildingInfo> Buildings { get; init; } = Array.Empty<CityBuildingInfo>();
+
+    /// <summary>Level-0 records: nothing to upgrade, but they may be ruins waiting to be rebuilt.</summary>
+    public IReadOnlyList<CityBuildingInfo> UnbuiltBuildings { get; init; } = Array.Empty<CityBuildingInfo>();
+
     public IReadOnlyList<CityBuildWorkInfo> Works { get; init; } = Array.Empty<CityBuildWorkInfo>();
     public IReadOnlyList<CityBuildWorkInfo> QueueSlots { get; init; } = Array.Empty<CityBuildWorkInfo>();
     public bool CityKnown { get; init; }
@@ -1218,6 +1231,18 @@ public static class Protocol
     public const ushort ChessBoardZoneInfoNotice = 0x33A0;
     public const ushort ChessBoardClearZoneRequest = 0x33A1;
     public const ushort ChessBoardClearZoneReply = 0x33A2;
+    public const ushort ChessBoardBoxInfoNotice = 0x3BBE;
+    public const ushort ChessBoardClaimBoxRewardRequest = 0x3BBF;
+    public const ushort ChessBoardClaimBoxRewardReply = 0x3BC0;
+    public const ushort CityActivateBuildingRequest = 0x2739;
+    public const ushort CityActivateBuildingReply = 0x273A;
+    public const ushort RebuildingRequest = 0x3B1F;
+    public const ushort RebuildingReply = 0x3B20;
+    public const ushort AllRebuildingRequest = 0x3B21;
+    public const ushort AllRebuildingReply = 0x3B22;
+    public const ushort RebuildingInfoNotice = 0x3B23;
+    public const uint BuildingStatusWaitActive = 2;
+    public const int ErrorAlreadyRebuilt = 5246;
     public const ushort NewbieKsBattleStageInfoRequest = 0x3ADD;
     public const ushort NewbieKsBattleStageInfoReply = 0x3ADE;
     public const ushort NewbieKsBattleFightStageRequest = 0x3ADF;
@@ -1970,6 +1995,34 @@ public static class Protocol
             throw new ArgumentOutOfRangeException(nameof(zoneId));
         return Pack(ChessBoardClearZoneRequest,
             FVarint(LayoutField("MsgCL2GSNewbieChessBoardClearZoneRequest", "ZoneId", 1), zoneId));
+    }
+
+    public static byte[] BuildChessBoardClaimBoxRewardRequest(uint boxId)
+    {
+        if (boxId == 0)
+            throw new ArgumentOutOfRangeException(nameof(boxId));
+        return Pack(ChessBoardClaimBoxRewardRequest,
+            FVarint(LayoutField("MsgCL2GSNewbieChessBoardClaimBoxRewardRequest", "BoxId", 1), boxId));
+    }
+
+    /// <summary>Repair a ruined shelter building (the wrench icon).</summary>
+    public static byte[] BuildRebuildingRequest(ulong buildingId)
+    {
+        if (buildingId == 0)
+            throw new ArgumentOutOfRangeException(nameof(buildingId));
+        return Pack(RebuildingRequest,
+            FVarint(LayoutField("MsgCL2GSRebuildingRequest", "BuildingId", 1), buildingId));
+    }
+
+    public static byte[] BuildAllRebuildingRequest() => Pack(AllRebuildingRequest);
+
+    /// <summary>Activate a building whose status is waiting for activation.</summary>
+    public static byte[] BuildCityActivateBuildingRequest(ulong buildingId)
+    {
+        if (buildingId == 0)
+            throw new ArgumentOutOfRangeException(nameof(buildingId));
+        return Pack(CityActivateBuildingRequest,
+            FVarint(LayoutField("MsgCL2GSCityActivateBuildingRequest", "BuildingId", 1), buildingId));
     }
 
     public static byte[] BuildChessBoardFinishFuncRequest(uint cellId, uint functionId)
@@ -3346,6 +3399,83 @@ public static class Protocol
             .Select(CheckedUInt32)
             .ToArray();
 
+    public static ShelterStepReply ParseRebuildingReply(byte[] body) =>
+        ParseShelterStepReply(body, "MsgGS2CLRebuildingReply", "BuildingId", 1, 99);
+
+    public static ShelterStepReply ParseCityActivateBuildingReply(byte[] body) =>
+        ParseShelterStepReply(body, "MsgGS2CLCityActivateBuildingReply", "BuildingId", 1, 99);
+
+    public static CityRebuildingList ParseAllRebuildingReply(byte[] body)
+    {
+        const string message = "MsgGS2CLAllRebuildingReply";
+        var fields = Parse(body);
+        var listField = LayoutField(message, "Rebuildings", 1);
+        var idField = LayoutField("RebuildingInfo", "BuildingId", 1);
+        var ids = fields
+            .Where(field => field.IsBytes && field.Number == listField)
+            .Select(field => GetVarint(Parse(field.Data), idField))
+            .Where(id => id != 0)
+            .ToArray();
+        return new CityRebuildingList(ids, CheckedInt32(GetVarint(fields, LayoutField(message, "ErrorCode", 99))));
+    }
+
+    /// <summary>The id of one freshly rebuilt building, or null for an empty notice.</summary>
+    public static ulong? ParseRebuildingInfoNotice(byte[] body)
+    {
+        if (GetBytes(Parse(body), LayoutField("MsgGS2CLRebuildingInfoNotice", "Info", 1)) is not { } info)
+            return null;
+        var id = GetVarint(Parse(info), LayoutField("RebuildingInfo", "BuildingId", 1));
+        return id == 0 ? null : id;
+    }
+
+    /// <summary>Every gift box still lying on the shelter chessboard.</summary>
+    public static IReadOnlyList<ChessBoardBox> ParseChessBoardBoxInfoNotice(byte[] body)
+    {
+        var boxes = new List<ChessBoardBox>();
+        if (GetBytes(Parse(body), LayoutField("MsgGS2CLNewbieChessBoardBoxInfoNotice", "BoxInfo", 1)) is not { } info)
+            return boxes;
+        var mapField = LayoutField("NewbieChessBoardBoxInfo", "ExistedBox", 1);
+        foreach (var field in Parse(info).Where(field => field.IsBytes && field.Number == mapField))
+        {
+            var entry = Parse(field.Data);
+            var boxId = CheckedUInt32(GetVarint(entry, 1));
+            if (boxId == 0)
+                continue;
+            var attr = GetBytes(entry, 2) is { } data ? Parse(data) : Parse(Array.Empty<byte>());
+            boxes.Add(new ChessBoardBox(
+                boxId,
+                CheckedUInt32(GetVarint(attr, LayoutField("NewbieChessBoardBoxAttr", "BoxType", 1))),
+                CheckedUInt32(GetVarint(attr, LayoutField("NewbieChessBoardBoxAttr", "ZoneId", 2))),
+                CheckedUInt32(GetVarint(attr, LayoutField("NewbieChessBoardBoxAttr", "RewardId", 3)))));
+        }
+
+        return boxes;
+    }
+
+    public static ChessBoardBoxClaimResult ParseChessBoardClaimBoxRewardReply(byte[] body)
+    {
+        const string message = "MsgGS2CLNewbieChessBoardClaimBoxRewardReply";
+        var fields = Parse(body);
+        var rewardField = LayoutField(message, "Reward", 3);
+        var resources = fields
+            .Where(field => field.IsBytes && field.Number == rewardField)
+            .Select(field =>
+            {
+                var resource = Parse(field.Data);
+                return new ResourceGrant
+                {
+                    ResType = CheckedUInt32(GetVarint(resource, LayoutField("Resource", "ResType", 1))),
+                    SubType = CheckedUInt32(GetVarint(resource, LayoutField("Resource", "SubType", 2))),
+                    Value = GetVarint(resource, LayoutField("Resource", "Value", 3))
+                };
+            })
+            .ToArray();
+        return new ChessBoardBoxClaimResult(
+            CheckedUInt32(GetVarint(fields, LayoutField(message, "BoxId", 2))),
+            resources,
+            CheckedInt32(GetVarint(fields, LayoutField(message, "ErrorCode", 1))));
+    }
+
     private static ShelterStepReply ParseShelterStepReply(
         byte[] body, string message, string idField, int idNumber, int errorNumber)
     {
@@ -4443,6 +4573,7 @@ public static class Protocol
             return snapshot;
 
         var buildings = new List<CityBuildingInfo>();
+        var unbuilt = new List<CityBuildingInfo>();
         var cityFields = Parse(cityBytes);
         var noobId = CheckedUInt32(GetVarint(cityFields, LayoutField("CityInfo", "NoobId", 7)));
         foreach (var field in cityFields)
@@ -4456,12 +4587,12 @@ public static class Protocol
                 var id = GetVarint(building, LayoutField("BuildingInfo", "Id", 1));
                 var type = CheckedUInt32(GetVarint(building, LayoutField("BuildingInfo", "Type", 2)));
                 var level = CheckedUInt32(GetVarint(building, LayoutField("BuildingInfo", "Level", 3)));
-                if (id == 0 || type == 0 || level == 0)
+                if (id == 0 || type == 0)
                     continue;
 
                 var (positionX, positionY, hasPosition) = ParseCityCoord(
                     GetBytes(building, LayoutField("BuildingInfo", "Position", 4)));
-                buildings.Add(new CityBuildingInfo(
+                (level == 0 ? unbuilt : buildings).Add(new CityBuildingInfo(
                     id,
                     type,
                     level,
@@ -4480,6 +4611,7 @@ public static class Protocol
             return new CityInfoSnapshot
             {
                 Buildings = buildings,
+                UnbuiltBuildings = unbuilt,
                 CityKnown = true,
                 NoobId = noobId,
                 ErrorCode = snapshot.ErrorCode
@@ -4491,6 +4623,7 @@ public static class Protocol
         return new CityInfoSnapshot
         {
             Buildings = buildings,
+            UnbuiltBuildings = unbuilt,
             Works = queueSnapshot.Works,
             QueueSlots = queueSnapshot.QueueSlots,
             CityKnown = true,

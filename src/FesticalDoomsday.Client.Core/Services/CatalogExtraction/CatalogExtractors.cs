@@ -788,6 +788,56 @@ public static class CatalogExtractors
             $"Exported {boards.Count} chessboards and {cleanTasks.Count} ruin tasks to {outputPath}");
     }
 
+    // ------------------------------------------------------------- broken shelter buildings
+
+    /// <summary>
+    /// The ruined shelter buildings with their repair conditions and resource
+    /// costs from <c>gameconfig_city_building_broken</c>.
+    /// </summary>
+    public static string ExtractBrokenBuildings(string bundleDirectory, string outputPath)
+    {
+        var rows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_city_building_broken_[0-9]*.ab"));
+        foreach (var row in rows)
+        {
+            BundleTableReader.RequireFields(row, "broken building",
+                "Id", "NoobId", "Order", "FrontGuideStep", "Appear", "LackNoviceguide", "UnlockRepair", "UnlockCondition");
+        }
+
+        if (rows.Count == 0)
+            throw new InvalidOperationException("The broken building table is empty.");
+
+        static JsonArray Numbers(object? value) => new(BundleTableReader.AsList(value)
+            .Select(entry => (JsonNode)BundleTableReader.ToInt64(entry)).ToArray());
+
+        // Placeholder entries such as [0] carry no condition and are dropped.
+        static JsonArray Entries(object? value, int length) => new(BundleTableReader.AsList(value)
+            .Where(entry => BundleTableReader.AsList(entry).Count == length)
+            .Select(entry => (JsonNode)Numbers(entry)).ToArray());
+
+        var payloadRows = new JsonArray();
+        foreach (var row in rows.OrderBy(row => Int(row, "NoobId")).ThenBy(row => Int(row, "Id"))
+                     .ThenBy(row => Int(row, "Order")))
+        {
+            var lack = List(row, "LackNoviceguide").Select(BundleTableReader.ToInt64).ToList();
+            payloadRows.Add((JsonNode)new JsonObject
+            {
+                ["noobId"] = Int(row, "NoobId"),
+                ["type"] = Int(row, "Id"),
+                ["order"] = Int(row, "Order"),
+                ["frontGuideStep"] = Int(row, "FrontGuideStep"),
+                ["appear"] = Numbers(row["Appear"]),
+                ["lackGuide"] = lack.Count == 2 ? lack[1] : 0,
+                ["unlockRepair"] = Entries(row["UnlockRepair"], 2),
+                ["cost"] = Entries(row["UnlockCondition"], 3)
+            });
+        }
+
+        var payload = new JsonObject { ["schemaVersion"] = 1, ["rows"] = payloadRows };
+        return Write(outputPath, payload,
+            $"Exported {payloadRows.Count} broken shelter buildings to {outputPath}");
+    }
+
     // ------------------------------------------------------------- personal science
 
     /// <summary>

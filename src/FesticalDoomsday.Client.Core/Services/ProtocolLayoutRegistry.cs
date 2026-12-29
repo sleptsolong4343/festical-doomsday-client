@@ -423,6 +423,54 @@ public static class ProtocolLayoutRegistry
             {
                 ["ErrorCode"] = 1, ["ZoneId"] = 2
             },
+            ["MsgGS2CLNewbieChessBoardBoxInfoNotice"] = new Dictionary<string, int>
+            {
+                ["BoxInfo"] = 1
+            },
+            ["NewbieChessBoardBoxInfo"] = new Dictionary<string, int>
+            {
+                ["ExistedBox"] = 1
+            },
+            ["NewbieChessBoardBoxAttr"] = new Dictionary<string, int>
+            {
+                ["BoxType"] = 1, ["ZoneId"] = 2, ["RewardId"] = 3
+            },
+            ["MsgCL2GSNewbieChessBoardClaimBoxRewardRequest"] = new Dictionary<string, int>
+            {
+                ["BoxId"] = 1
+            },
+            ["MsgGS2CLNewbieChessBoardClaimBoxRewardReply"] = new Dictionary<string, int>
+            {
+                ["ErrorCode"] = 1, ["BoxId"] = 2, ["Reward"] = 3
+            },
+            ["MsgCL2GSCityActivateBuildingRequest"] = new Dictionary<string, int>
+            {
+                ["BuildingId"] = 1
+            },
+            ["MsgGS2CLCityActivateBuildingReply"] = new Dictionary<string, int>
+            {
+                ["BuildingId"] = 1, ["ErrorCode"] = 99
+            },
+            ["MsgCL2GSRebuildingRequest"] = new Dictionary<string, int>
+            {
+                ["BuildingId"] = 1
+            },
+            ["MsgGS2CLRebuildingReply"] = new Dictionary<string, int>
+            {
+                ["BuildingId"] = 1, ["ErrorCode"] = 99
+            },
+            ["MsgGS2CLAllRebuildingReply"] = new Dictionary<string, int>
+            {
+                ["Rebuildings"] = 1, ["ErrorCode"] = 99
+            },
+            ["MsgGS2CLRebuildingInfoNotice"] = new Dictionary<string, int>
+            {
+                ["Info"] = 1
+            },
+            ["RebuildingInfo"] = new Dictionary<string, int>
+            {
+                ["BuildingId"] = 1
+            },
             ["MsgGS2CLNewbieKsBattleStageInfoReply"] = new Dictionary<string, int>
             {
                 ["ErrorCode"] = 1, ["LastChallengeFormation"] = 2, ["ClearedIndependentStage"] = 3,

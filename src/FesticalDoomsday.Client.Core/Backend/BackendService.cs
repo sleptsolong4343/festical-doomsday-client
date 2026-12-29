@@ -1680,11 +1680,12 @@ public sealed class BackendService : IDisposable
         // ---- shelter fog and city tasks (guarded by _shelterLock) ----------
         private enum ShelterStepKind
         {
-            FogRecord, TaskCost, TaskClaim, ZoneClear, ChessFunction, RuinClear, KsStageInfo, KsFight
+            FogRecord, TaskCost, TaskClaim, ZoneClear, ChessFunction, RuinClear, KsStageInfo, KsFight,
+            BoxClaim, Activate, RebuildList, Rebuild
         }
         private sealed record PendingShelterStep(
             ShelterStepKind Kind, uint Id, double SentAt, uint CellId = 0,
-            IReadOnlyDictionary<uint, uint>? Formation = null, bool LastAttempt = true);
+            IReadOnlyDictionary<uint, uint>? Formation = null, bool LastAttempt = true, string? Label = null);
         private readonly object _shelterLock = new();
         private readonly HashSet<uint> _recordedGuideIds = new();
         private bool _recordedGuidesKnown;
@@ -1692,6 +1693,11 @@ public sealed class BackendService : IDisposable
         private readonly HashSet<uint> _chessCompleted = new();
         private readonly HashSet<uint> _chessZones = new();
         private bool _chessZonesKnown;
+        private readonly Dictionary<uint, ChessBoardBox> _chessBoxes = new();
+        private readonly HashSet<ulong> _rebuiltBuildingIds = new();
+        private bool _rebuildListKnown;
+        private BrokenBuildingCatalog? _brokenBuildingCatalog;
+        private bool _brokenBuildingCatalogFailed;
         private ChessboardCatalog? _chessboardCatalog;
         private bool _chessboardCatalogFailed;
         private bool _ksStageInfoKnown;
@@ -3612,9 +3618,45 @@ public sealed class BackendService : IDisposable
             return null;
         }
 
+        private BrokenBuildingCatalog? GrowUpBrokenBuildings()
+        {
+            string error;
+            lock (_shelterLock)
+            {
+                if (_brokenBuildingCatalog is not null || _brokenBuildingCatalogFailed)
+                    return _brokenBuildingCatalog;
+                try
+                {
+                    return _brokenBuildingCatalog = BrokenBuildingCatalog.LoadDefault();
+                }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException)
+                {
+                    _brokenBuildingCatalogFailed = true;
+                    error = exception.Message;
+                }
+            }
+
+            Log($"Could not load the broken building data; ruins are not repaired: {error}", "warn");
+            return null;
+        }
+
+        /// <summary>Ruins not yet rebuilt. Callers hold <see cref="_shelterLock"/>.</summary>
+        private IReadOnlyList<BrokenBuilding> UnrepairedBuildings(
+            BrokenBuildingCatalog? broken, CityInfoSnapshot snapshot) =>
+            broken?.Find(snapshot.NoobId, snapshot.Buildings.Concat(snapshot.UnbuiltBuildings))
+                .Where(ruin => !_rebuiltBuildingIds.Contains(ruin.Building.Id) && ruin.Building.Id <= uint.MaxValue)
+                .ToArray() ?? Array.Empty<BrokenBuilding>();
+
+        private static uint ShelterCastleLevel(CityInfoSnapshot snapshot) => snapshot.Buildings
+            .Where(building => building.Type == CityGrowthPlanner.CastleBuildingType)
+            .Select(building => building.Level)
+            .DefaultIfEmpty(0u)
+            .Max();
+
         /// <summary>
         /// Send the next shelter-opening request, one at a time: claim a finished
-        /// city task, pay a resource-priced one, clear a chessboard fog zone, walk
+        /// city task, pay a resource-priced one, collect a chessboard gift box,
+        /// activate or repair a building, clear a chessboard fog zone, walk
         /// the chessboard (winning its KS battles), clear ruins, or record the guide
         /// step of the next fog area. Returns true while GrowUP should wait for the server.
         /// </summary>
@@ -3623,7 +3665,8 @@ public sealed class BackendService : IDisposable
         {
             var areas = GrowUpShelterAreas();
             var chess = GrowUpChessboard();
-            if (areas is null && chess is null)
+            var broken = GrowUpBrokenBuildings();
+            if (areas is null && chess is null && broken is null)
                 return false;
 
             HeroRecord[] heroes;
@@ -3649,7 +3692,7 @@ public sealed class BackendService : IDisposable
                     }
                 }
 
-                if (!waiting && NextShelterStep(areas, chess, snapshot.NoobId, balances, heroes) is { } step)
+                if (!waiting && NextShelterStep(areas, chess, broken, snapshot, balances, heroes) is { } step)
                     _shelterPending = next = step;
             }
 
@@ -3664,7 +3707,7 @@ public sealed class BackendService : IDisposable
 
             if (next is null)
             {
-                ReportShelterIdle(areas, chess, snapshot, balances, heroes.Length > 0);
+                ReportShelterIdle(areas, chess, broken, snapshot, balances, heroes.Length > 0);
                 return false;
             }
 
@@ -3679,6 +3722,10 @@ public sealed class BackendService : IDisposable
                     ShelterStepKind.RuinClear => Protocol.BuildTaskClientActionCompleteRequest(next.Id),
                     ShelterStepKind.KsStageInfo => Protocol.BuildNewbieKsBattleStageInfoRequest(),
                     ShelterStepKind.KsFight => Protocol.BuildNewbieKsBattleFightStageRequest(next.Id, next.Formation!),
+                    ShelterStepKind.BoxClaim => Protocol.BuildChessBoardClaimBoxRewardRequest(next.Id),
+                    ShelterStepKind.Activate => Protocol.BuildCityActivateBuildingRequest(next.Id),
+                    ShelterStepKind.RebuildList => Protocol.BuildAllRebuildingRequest(),
+                    ShelterStepKind.Rebuild => Protocol.BuildRebuildingRequest(next.Id),
                     _ => Protocol.BuildTaskCityTaskAwardRequest(next.Id)
                 });
             }
@@ -3705,6 +3752,10 @@ public sealed class BackendService : IDisposable
             ShelterStepKind.RuinClear => "MsgCL2GSTaskClientActionCompleteRequest 0x2C54",
             ShelterStepKind.KsStageInfo => "MsgCL2GSNewbieKsBattleStageInfoRequest 0x3ADD",
             ShelterStepKind.KsFight => "MsgCL2GSNewbieKsBattleFightStageRequest 0x3ADF",
+            ShelterStepKind.BoxClaim => "MsgCL2GSNewbieChessBoardClaimBoxRewardRequest 0x3BBF",
+            ShelterStepKind.Activate => "MsgCL2GSCityActivateBuildingRequest 0x2739",
+            ShelterStepKind.RebuildList => "MsgCL2GSAllRebuildingRequest 0x3B21",
+            ShelterStepKind.Rebuild => "MsgCL2GSRebuildingRequest 0x3B1F",
             _ => "TaskCityTaskAwardRequest 0x2C5A"
         };
 
@@ -3716,6 +3767,10 @@ public sealed class BackendService : IDisposable
             ShelterStepKind.ChessFunction => "NewbieChessBoardFinishFuncReply 0x339F",
             ShelterStepKind.KsStageInfo => "NewbieKsBattleStageInfoReply 0x3ADE",
             ShelterStepKind.KsFight => "NewbieKsBattleFightStageReply 0x3AE0",
+            ShelterStepKind.BoxClaim => "NewbieChessBoardClaimBoxRewardReply 0x3BC0",
+            ShelterStepKind.Activate => "CityActivateBuildingReply 0x273A",
+            ShelterStepKind.RebuildList => "AllRebuildingReply 0x3B22",
+            ShelterStepKind.Rebuild => "RebuildingReply 0x3B20",
             _ => "TaskCityTaskAwardReply 0x2C5B"
         };
 
@@ -3724,7 +3779,7 @@ public sealed class BackendService : IDisposable
         /// account log shows what the automation saw instead of staying silent.
         /// </summary>
         private void ReportShelterIdle(
-            ShelterAreaCatalog? areas, ChessboardCatalog? chess,
+            ShelterAreaCatalog? areas, ChessboardCatalog? chess, BrokenBuildingCatalog? broken,
             CityInfoSnapshot snapshot, CityResourceBalances balances, bool hasHeroes)
         {
             var now = Monotonic.Now;
@@ -3732,18 +3787,24 @@ public sealed class BackendService : IDisposable
                 return;
             _shelterLastIdleReport = now;
 
-            var castleLevel = snapshot.Buildings
-                .Where(building => building.Type == CityGrowthPlanner.CastleBuildingType)
-                .Select(building => building.Level)
-                .DefaultIfEmpty(0u)
-                .Max();
+            var castleLevel = ShelterCastleLevel(snapshot);
             var noobId = snapshot.NoobId;
             string guideState;
             int claimable, payable;
             string nextFog;
             string? chessState = null;
+            string[] ruins;
+            int boxes;
             lock (_shelterLock)
             {
+                boxes = _chessBoxes.Count;
+                ruins = UnrepairedBuildings(broken, snapshot)
+                    .Select(ruin => $"{GrowUpBuildingName(ruin.Building.Type)} (id {ruin.Building.Id}): " +
+                        (_shelterRefused.Contains((ShelterStepKind.Rebuild, (uint)ruin.Building.Id))
+                            ? "refused by the server"
+                            : BrokenBuildingCatalog.Blocker(ruin.Rule, castleLevel, _recordedGuideIds, _chessZones, balances)
+                                is { } need ? $"needs {need}" : "ready"))
+                    .ToArray();
                 guideState = _recordedGuidesKnown
                     ? $"{_recordedGuideIds.Count} received from the login notice"
                     : "login notice NOT received (fog steps stay blocked)";
@@ -3766,6 +3827,10 @@ public sealed class BackendService : IDisposable
                 $"ready to pay: {payable}, next fog to open: {nextFog}. Nothing to send now.");
             if (chessState is not null)
                 Log(chessState);
+            if (ruins.Length > 0 || boxes > 0)
+                Log($"Shelter ruins still broken: {ruins.Length}" +
+                    (ruins.Length == 0 ? string.Empty : $" [{string.Join("; ", ruins)}]") +
+                    $"; gift boxes left on the map: {boxes}.");
         }
 
         /// <summary>Callers hold <see cref="_shelterLock"/>.</summary>
@@ -3804,9 +3869,10 @@ public sealed class BackendService : IDisposable
         }
 
         private PendingShelterStep? NextShelterStep(
-            ShelterAreaCatalog? areas, ChessboardCatalog? chess, uint noobId, CityResourceBalances balances,
-            IReadOnlyList<HeroRecord> heroes)
+            ShelterAreaCatalog? areas, ChessboardCatalog? chess, BrokenBuildingCatalog? broken,
+            CityInfoSnapshot snapshot, CityResourceBalances balances, IReadOnlyList<HeroRecord> heroes)
         {
+            var noobId = snapshot.NoobId;
             uint FirstTask(ShelterStepKind kind, uint status, Func<uint, bool> eligible) => _cityTaskStatuses
                 .Where(pair => pair.Value == status && !_shelterRefused.Contains((kind, pair.Key)) && eligible(pair.Key))
                 .Select(pair => pair.Key)
@@ -3824,6 +3890,43 @@ public sealed class BackendService : IDisposable
                                   <= balances.Get(group.Key.Type, group.Key.Id)));
             if (pay != 0)
                 return new PendingShelterStep(ShelterStepKind.TaskCost, pay, Monotonic.Now);
+
+            var box = _chessBoxes.Values
+                .Where(entry => (entry.ZoneId == 0 || !_chessZonesKnown || _chessZones.Contains(entry.ZoneId)) &&
+                                !_shelterRefused.Contains((ShelterStepKind.BoxClaim, entry.BoxId)))
+                .OrderBy(entry => entry.BoxId)
+                .FirstOrDefault();
+            if (box is not null)
+                return new PendingShelterStep(ShelterStepKind.BoxClaim, box.BoxId, Monotonic.Now);
+
+            var waiting = snapshot.Buildings.Concat(snapshot.UnbuiltBuildings)
+                .FirstOrDefault(building =>
+                    building.Status == Protocol.BuildingStatusWaitActive && building.Id <= uint.MaxValue &&
+                    !_shelterRefused.Contains((ShelterStepKind.Activate, (uint)building.Id)));
+            if (waiting is not null)
+            {
+                return new PendingShelterStep(ShelterStepKind.Activate, (uint)waiting.Id, Monotonic.Now,
+                    Label: GrowUpBuildingName(waiting.Type));
+            }
+
+            var ruins = UnrepairedBuildings(broken, snapshot);
+            if (ruins.Count > 0)
+            {
+                // The rebuilt list tells which ruins were already repaired; without a reply the server still decides.
+                if (!_rebuildListKnown && !_shelterRefused.Contains((ShelterStepKind.RebuildList, noobId)))
+                    return new PendingShelterStep(ShelterStepKind.RebuildList, noobId, Monotonic.Now);
+
+                var castleLevel = ShelterCastleLevel(snapshot);
+                var repair = ruins.FirstOrDefault(ruin =>
+                    !_shelterRefused.Contains((ShelterStepKind.Rebuild, (uint)ruin.Building.Id)) &&
+                    BrokenBuildingCatalog.Blocker(
+                        ruin.Rule, castleLevel, _recordedGuideIds, _chessZones, balances) is null);
+                if (repair is not null)
+                {
+                    return new PendingShelterStep(ShelterStepKind.Rebuild, (uint)repair.Building.Id, Monotonic.Now,
+                        Label: GrowUpBuildingName(repair.Building.Type));
+                }
+            }
 
             if (chess is not null && chess.HasBoard(noobId))
             {
@@ -3898,6 +4001,10 @@ public sealed class BackendService : IDisposable
             ShelterStepKind.ChessFunction => $"chessboard function {step.Id}" +
                                              (step.CellId == 0 ? string.Empty : $" on cell {step.CellId}"),
             ShelterStepKind.RuinClear => $"the ruin clearing of city task {step.Id}",
+            ShelterStepKind.BoxClaim => $"the claim of gift box {step.Id}",
+            ShelterStepKind.Activate => $"the activation of {step.Label} (building {step.Id})",
+            ShelterStepKind.RebuildList => "the rebuilt building list query",
+            ShelterStepKind.Rebuild => $"the repair of ruined {step.Label} (building {step.Id})",
             _ => $"the reward claim of city task {step.Id}"
         };
 
@@ -3913,6 +4020,8 @@ public sealed class BackendService : IDisposable
                     ShelterStepKind.ZoneClear => Protocol.ParseChessBoardClearZoneReply(body),
                     ShelterStepKind.ChessFunction => Protocol.ParseChessBoardFinishFuncReply(body),
                     ShelterStepKind.KsFight => Protocol.ParseNewbieKsBattleFightStageReply(body),
+                    ShelterStepKind.Activate => Protocol.ParseCityActivateBuildingReply(body),
+                    ShelterStepKind.Rebuild => Protocol.ParseRebuildingReply(body),
                     _ => Protocol.ParseTaskCityTaskAwardReply(body)
                 };
             }
@@ -3939,9 +4048,16 @@ public sealed class BackendService : IDisposable
                     }
                 }
 
-                if (reply.ErrorCode == 0 && reply.Id != 0)
+                if (kind == ShelterStepKind.Rebuild && reply.Id != 0 &&
+                    (reply.ErrorCode == 0 || reply.ErrorCode == Protocol.ErrorAlreadyRebuilt))
                 {
-                    if (kind == ShelterStepKind.FogRecord)
+                    _rebuiltBuildingIds.Add(reply.Id);
+                }
+                else if (reply.ErrorCode == 0 && reply.Id != 0)
+                {
+                    if (kind == ShelterStepKind.Activate)
+                        _shelterRefused.Add((kind, reply.Id)); // not resent while the city list is still stale
+                    else if (kind == ShelterStepKind.FogRecord)
                         _recordedGuideIds.Add(reply.Id);
                     else if (kind == ShelterStepKind.TaskCost)
                         _cityTaskStatuses[reply.Id] = Protocol.TaskStatusAward;
@@ -4019,6 +4135,135 @@ public sealed class BackendService : IDisposable
             else
                 Log($"KS battle progress ({name}): {info.ClearedStages.Count} cleared stage(s), " +
                     $"saved formation [{DescribeFormation(info.LastFormation)}].");
+
+            if (requested)
+                ScheduleGrowUp(0.5);
+        }
+
+        private void HandleAllRebuildingReply(byte[] body)
+        {
+            CityRebuildingList list;
+            try
+            {
+                list = Protocol.ParseAllRebuildingReply(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the rebuilt building list: {exception.Message}", "warn");
+                return;
+            }
+
+            var requested = false;
+            lock (_shelterLock)
+            {
+                if (_shelterPending is { Kind: ShelterStepKind.RebuildList } pending)
+                {
+                    requested = true;
+                    _shelterPending = null;
+                    if (list.ErrorCode != 0)
+                        _shelterRefused.Add((pending.Kind, pending.Id));
+                }
+
+                if (list.ErrorCode == 0)
+                {
+                    _rebuildListKnown = true;
+                    _rebuiltBuildingIds.UnionWith(list.BuildingIds);
+                }
+            }
+
+            var name = ShelterReplyName(ShelterStepKind.RebuildList);
+            if (list.ErrorCode != 0)
+                Log($"The server rejected the rebuilt building list query: {name}, error {list.ErrorCode}.", "warn");
+            else
+                Log($"Rebuilt shelter buildings ({name}): {list.BuildingIds.Count}.");
+
+            if (requested)
+                ScheduleGrowUp(0.5);
+        }
+
+        private void HandleRebuildingInfoNotice(byte[] body)
+        {
+            try
+            {
+                if (Protocol.ParseRebuildingInfoNotice(body) is not { } buildingId)
+                    return;
+                lock (_shelterLock)
+                    _rebuiltBuildingIds.Add(buildingId);
+                Log($"RebuildingInfoNotice (0x3B23): building {buildingId} is rebuilt.");
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode a rebuilding notice: {exception.Message}", "warn");
+            }
+        }
+
+        private void HandleChessBoardBoxInfoNotice(byte[] body)
+        {
+            try
+            {
+                var boxes = Protocol.ParseChessBoardBoxInfoNotice(body);
+                lock (_shelterLock)
+                {
+                    _chessBoxes.Clear();
+                    foreach (var box in boxes)
+                        _chessBoxes[box.BoxId] = box;
+                }
+
+                Log($"Chessboard BoxInfoNotice (0x3BBE): {boxes.Count} gift box(es) on the map" +
+                    (boxes.Count == 0
+                        ? "."
+                        : $" [{string.Join(", ", boxes.Select(box => $"{box.BoxId} in zone {box.ZoneId}"))}]."));
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the chessboard gift boxes: {exception.Message}", "warn");
+            }
+        }
+
+        private void HandleChessBoardBoxClaimReply(byte[] body)
+        {
+            ChessBoardBoxClaimResult result;
+            try
+            {
+                result = Protocol.ParseChessBoardClaimBoxRewardReply(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode a gift box reply: {exception.Message}", "warn");
+                return;
+            }
+
+            var requested = false;
+            lock (_shelterLock)
+            {
+                if (_shelterPending is { Kind: ShelterStepKind.BoxClaim } pending &&
+                    (pending.Id == result.BoxId || (result.BoxId == 0 && result.ErrorCode != 0)))
+                {
+                    requested = true;
+                    _shelterPending = null;
+                    if (result.ErrorCode != 0)
+                        _shelterRefused.Add((pending.Kind, pending.Id));
+                }
+
+                if (result.ErrorCode == 0)
+                    _chessBoxes.Remove(result.BoxId);
+            }
+
+            var name = ShelterReplyName(ShelterStepKind.BoxClaim);
+            if (result.ErrorCode != 0)
+            {
+                Log($"The server rejected the claim of gift box {result.BoxId}: {name}, error {result.ErrorCode}.",
+                    "warn");
+            }
+            else
+            {
+                var rewards = string.Join(", ", result.Resources.Select(reward =>
+                    reward.ResType == CityResourceBalances.BaseResourceType
+                        ? $"{reward.Value} {ResourceName(reward.SubType)}"
+                        : $"{reward.Value} x item {reward.ResType}/{reward.SubType}"));
+                Log($"Collected gift box {result.BoxId} ({name})" +
+                    (rewards.Length == 0 ? "." : $": {rewards}."));
+            }
 
             if (requested)
                 ScheduleGrowUp(0.5);
@@ -4151,6 +4396,9 @@ public sealed class BackendService : IDisposable
                 _chessCompleted.Clear();
                 _chessZones.Clear();
                 _chessZonesKnown = false;
+                _chessBoxes.Clear();
+                _rebuiltBuildingIds.Clear();
+                _rebuildListKnown = false;
                 _ksStageInfoKnown = false;
                 _ksClearedStages.Clear();
                 _ksSavedFormation.Clear();
@@ -4599,6 +4847,7 @@ public sealed class BackendService : IDisposable
                     snapshot = new CityInfoSnapshot
                     {
                         Buildings = snapshot.Buildings,
+                        UnbuiltBuildings = snapshot.UnbuiltBuildings,
                         Works = previous.Works,
                         QueueSlots = previous.QueueSlots,
                         CityKnown = snapshot.CityKnown,
@@ -4662,6 +4911,7 @@ public sealed class BackendService : IDisposable
                 _citySnapshot = new CityInfoSnapshot
                 {
                     Buildings = previous?.Buildings ?? Array.Empty<CityBuildingInfo>(),
+                    UnbuiltBuildings = previous?.UnbuiltBuildings ?? Array.Empty<CityBuildingInfo>(),
                     Works = queue.Works,
                     QueueSlots = queue.QueueSlots,
                     CityKnown = previous?.CityKnown ?? false,
@@ -6863,6 +7113,7 @@ public sealed class BackendService : IDisposable
                 var planningSnapshot = new CityInfoSnapshot
                 {
                     Buildings = snapshot.Buildings,
+                    UnbuiltBuildings = snapshot.UnbuiltBuildings,
                     Works = works,
                     QueueSlots = snapshot.QueueSlots,
                     CityKnown = true,
@@ -8034,6 +8285,9 @@ public sealed class BackendService : IDisposable
                     _citySnapshot = new CityInfoSnapshot
                     {
                         Buildings = buildings,
+                        UnbuiltBuildings = current.UnbuiltBuildings
+                            .Where(existing => existing.Id != building.Id)
+                            .ToArray(),
                         Works = current.Works,
                         QueueSlots = current.QueueSlots,
                         CityKnown = current.CityKnown,
@@ -15796,6 +16050,24 @@ public sealed class BackendService : IDisposable
                     break;
                 case Protocol.NewbieKsBattleFightStageReply:
                     HandleShelterStepReply(ShelterStepKind.KsFight, body);
+                    break;
+                case Protocol.CityActivateBuildingReply:
+                    HandleShelterStepReply(ShelterStepKind.Activate, body);
+                    break;
+                case Protocol.RebuildingReply:
+                    HandleShelterStepReply(ShelterStepKind.Rebuild, body);
+                    break;
+                case Protocol.AllRebuildingReply:
+                    HandleAllRebuildingReply(body);
+                    break;
+                case Protocol.RebuildingInfoNotice:
+                    HandleRebuildingInfoNotice(body);
+                    break;
+                case Protocol.ChessBoardBoxInfoNotice:
+                    HandleChessBoardBoxInfoNotice(body);
+                    break;
+                case Protocol.ChessBoardClaimBoxRewardReply:
+                    HandleChessBoardBoxClaimReply(body);
                     break;
                 case Protocol.TaskMainTaskUpdateNotice:
                 case Protocol.TaskOpenChapterNotice:

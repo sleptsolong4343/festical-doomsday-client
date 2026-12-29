@@ -63,6 +63,7 @@ public class CatalogExtractionTests
             Assert.Contains("Exported", CatalogExtractors.ExtractBountyCatalog(bundleDir, Output("bounty_catalog.json")));
             Assert.Contains("Exported", CatalogExtractors.ExtractShelterAreas(bundleDir, Output("shelter_areas.json")));
             Assert.Contains("Exported", CatalogExtractors.ExtractChessboard(bundleDir, Output("chessboard.json")));
+            Assert.Contains("Exported", CatalogExtractors.ExtractBrokenBuildings(bundleDir, Output("broken_buildings.json")));
 
             using (var edge = Read("edge_servers.json"))
             {

@@ -25,6 +25,8 @@ Nothing is written if dumping, parsing, or validation fails.
 | `city_growth_catalog.json` | `CatalogExtractors.ExtractCityGrowthCatalog` | `CityGrowthCatalog` |
 | `shelter_areas.json` | `CatalogExtractors.ExtractShelterAreas` (`default_landform`, `guide_fog`, `task_city` costs) | `ShelterAreaCatalog` (GrowUP fog opening and placement) |
 | `chessboard.json` | `CatalogExtractors.ExtractChessboard` (`chessboard`, `chessboard_zone`, `chessboard_function` with KS battle stage ids, `task_city` ruins) | `ChessboardCatalog` (GrowUP fog zones and KS battle cells for chessboard NoobIds) |
+| `broken_buildings.json` | `CatalogExtractors.ExtractBrokenBuildings` (`city_building_broken` repair conditions and costs) | `BrokenBuildingCatalog` (GrowUP repair of ruined shelter buildings) |
+
 | `alliance_tech_catalog.json` | `CatalogExtractors.ExtractAllianceTechCatalog` | `AllianceTechCatalog` |
 | `farm_catalog.json` | `CatalogExtractors.ExtractFarmCatalog` (troops, heroes, nodes, castle/VIP limits, Refinery exp costs + seed ores, workshop-vehicle names) | `FarmCatalog` |
 | `trading_post_levels.json` | `CatalogExtractors.ExtractTradingPostLevels` (`CityTradingpostLv`) | `TradingPostLevels` |

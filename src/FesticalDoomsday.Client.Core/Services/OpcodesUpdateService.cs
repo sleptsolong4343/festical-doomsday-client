@@ -512,6 +512,7 @@ public sealed class OpcodesUpdateService
         ("city growth catalog", "city_growth_catalog.json", CatalogExtractors.ExtractCityGrowthCatalog),
         ("shelter areas", "shelter_areas.json", CatalogExtractors.ExtractShelterAreas),
         ("shelter chessboard", "chessboard.json", CatalogExtractors.ExtractChessboard),
+        ("broken shelter buildings", "broken_buildings.json", CatalogExtractors.ExtractBrokenBuildings),
         ("city buildings", "city_buildings.json", CatalogExtractors.ExtractCityBuildings),
         ("personal science catalog", "science_catalog.json", CatalogExtractors.ExtractScienceCatalog),
         ("alliance technology catalog", "alliance_tech_catalog.json", CatalogExtractors.ExtractAllianceTechCatalog),

@@ -137,7 +137,8 @@ public class OpcodesUpdateServiceTests
                      "city_growth_catalog.json", "city_buildings.json",
                      "science_catalog.json", "alliance_tech_catalog.json",
                      "farm_catalog.json", "trading_post_levels.json",
-                     "name_book.json", "bounty_catalog.json", "shelter_areas.json", "chessboard.json"
+                     "name_book.json", "bounty_catalog.json", "shelter_areas.json", "chessboard.json",
+                     "broken_buildings.json"
                  })
         {
             await File.WriteAllTextAsync(Path.Combine(directory.Path, outputName), "{}");
