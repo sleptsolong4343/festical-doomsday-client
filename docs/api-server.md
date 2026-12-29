@@ -127,9 +127,11 @@ model; the API does not reimplement any game operation.
 
 Open **Telegram Bot Settings** from either desktop UI to configure the bot through
 the Server API. Enter a BotFather token, comma-separated numeric SuperAdmin IDs,
-and one `GroupName=TelegramUserId,TelegramUserId` assignment per line. A manager
-can only view and control accounts in assigned groups; SuperAdmins can select any
-configured account group or **All groups**. The bot uses Telegram long polling and
+and comma-separated manager Telegram user IDs next to each group row. The rows
+match the client's left panel: **All accounts**, account groups (including
+**No Group**), and alliances. A manager can only view and control accounts in
+assigned groups; the **All accounts** row grants access to every account. SuperAdmins
+can select any group row. The bot uses Telegram long polling and
 provides group connection controls, Auto Farm, GrowUP, training, farm reconnect,
 resource summaries, and a confirmation-based bulk resource-transfer flow.
 

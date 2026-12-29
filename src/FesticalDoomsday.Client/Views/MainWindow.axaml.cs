@@ -377,7 +377,7 @@ public partial class MainWindow : Window
         try
         {
             var host = EnsureTelegramBotHost();
-            var dialog = new TelegramControlSettingsWindow(host.Settings, () => host.RestartAsync());
+            var dialog = new TelegramControlSettingsWindow(host.Settings, () => host.RestartAsync(), _accounts);
             await dialog.ShowDialog(this);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
@@ -1296,7 +1296,7 @@ public partial class MainWindow : Window
     private IReadOnlyList<AccountSession> GetSelectedAccounts() =>
         _accounts.Where(account => account.IsSelected).ToArray();
 
-    private IReadOnlyList<AccountSession> GetAutoTrainingTargets() =>
+    private IReadOnlyList<AccountSession> GetConnectedGroupTargets() =>
         GetSelectedOrAllAccounts().Where(account => account.IsConnected).ToArray();
 
     private void UpdateAccountCards()
@@ -1693,10 +1693,16 @@ public partial class MainWindow : Window
 
         var selectedAccounts = GetSelectedAccounts();
         SelectionMenuItem.IsEnabled = selectedAccounts.Count > 0;
-        var autoTrainingTargets = GetAutoTrainingTargets();
+        var autoTrainingTargets = GetConnectedGroupTargets();
         AutoTrainingButton.Content = Localizer.Instance[
             autoTrainingTargets.Any(account => account.AutoTrainingEnabled) ? "AutoTrainingOn" : "AutoTrainingStart"];
         AutoTrainingButton.IsEnabled = autoTrainingTargets.Count > 0 && !busy;
+        AutoFarmGroupButton.Content = Localizer.Instance[
+            connectedAccounts.Any(account => account.AutoFarm.Enabled) ? "AutoFarmGroupOn" : "AutoFarmGroupStart"];
+        AutoFarmGroupButton.IsEnabled = connectedAccounts.Length > 0 && !busy;
+        GrowUpGroupButton.Content = Localizer.Instance[
+            connectedAccounts.Any(account => account.GrowUpEnabled) ? "GrowUpGroupOn" : "GrowUpButton"];
+        GrowUpGroupButton.IsEnabled = connectedAccounts.Length > 0 && !busy;
         var hasConnectedSelectedAccount = selectedAccounts
             .Any(account => account.IsConnected);
         JoinSelectedMenuItem.IsEnabled = hasConnectedSelectedAccount && !busy;
@@ -1968,7 +1974,7 @@ public partial class MainWindow : Window
 
     private void AutoTraining_Click(object? sender, RoutedEventArgs e)
     {
-        var targets = GetAutoTrainingTargets();
+        var targets = GetConnectedGroupTargets();
         if (targets.Count == 0)
             return;
 
@@ -1994,14 +2000,16 @@ public partial class MainWindow : Window
         UpdateControls();
     }
 
-    private void StartAutoFarm_Click(object? sender, RoutedEventArgs e)
+    private void AutoFarmGroup_Click(object? sender, RoutedEventArgs e)
     {
-        _autoFarmEnabled = !_autoFarmEnabled;
+        var targets = GetConnectedGroupTargets();
+        if (targets.Count == 0)
+            return;
 
+        _autoFarmEnabled = !targets.Any(account => account.AutoFarm.Enabled);
         if (_autoFarmEnabled)
         {
-            var connected = _accounts.Where(account => account.IsConnected).ToArray();
-            var sent = connected.Count(StartAutoFarmFor);
+            var sent = targets.Count(StartAutoFarmFor);
 
             var message = sent == 0
                 ? Localizer.Instance.Format("TextStartAutoFarmOnNoArmyHint")
@@ -2011,11 +2019,11 @@ public partial class MainWindow : Window
         }
         else
         {
-            var targets = _accounts.Where(account => account.IsConnected && account.FarmRunning).ToArray();
             foreach (var account in targets)
             {
                 account.AutoFarm.Enabled = false;
-                SendAutoFarmPlan(account);
+                // Goes through the plan save so the disabled state is persisted and the stop reaches the backend.
+                HandleAutoFarmPlanSaved(account, new AutoFarmPlanSavedEventArgs());
             }
 
             var message = Localizer.Instance.Format("TextAutoFarmOffRunning");
@@ -2023,6 +2031,46 @@ public partial class MainWindow : Window
             AddLog(message);
         }
 
+        UpdateControls();
+    }
+
+    private void GrowUpGroup_Click(object? sender, RoutedEventArgs e)
+    {
+        var targets = GetConnectedGroupTargets();
+        if (targets.Count == 0)
+            return;
+
+        var start = !targets.Any(account => account.GrowUpEnabled);
+        IEnumerable<AccountSession> changing = start
+            ? targets
+            : targets.Where(account => account.GrowUpEnabled);
+        var sent = 0;
+        foreach (var account in changing)
+        {
+            var ok = start
+                ? TrySendToBackend(account, new
+                {
+                    action = "growup_start",
+                    account = account.CapturePath,
+                    mode = "city",
+                    research = true,
+                    heroes = true,
+                    use_bag_resources = false
+                })
+                : TrySendToBackend(account, new
+                {
+                    action = "growup_stop",
+                    account = account.CapturePath
+                });
+            if (ok)
+                sent++;
+        }
+
+        var message = start
+            ? Localizer.Instance.Format("TextGrowUpGroupStarted", sent)
+            : Localizer.Instance.Format("TextGrowUpGroupStopped", sent);
+        SetStatus(message, start ? "success" : "info");
+        AddLog(message, start ? "success" : "info");
         UpdateControls();
     }
 
@@ -3396,11 +3444,12 @@ public partial class MainWindow : Window
                     var activities = (int)GetNumber(message, "activities_claimed");
                     var mall = (int)GetNumber(message, "mall_claimed");
                     var fortClaims = (int)GetNumber(message, "alliance_fort_claims");
+                    var mailClaims = (int)GetNumber(message, "mail_claimed");
                     var errors = (int)GetNumber(message, "errors");
-                    if (gifts + activities + mall + fortClaims > 0 || errors > 0)
+                    if (gifts + activities + mall + fortClaims + mailClaims > 0 || errors > 0)
                     {
                         AddLog(prefix + Localizer.Instance.Format("GiftCollectResult",
-                            account.Name, gifts, activities, mall, fortClaims), errors > 0 ? "warn" : "info");
+                            account.Name, gifts, activities, mall, fortClaims, mailClaims), errors > 0 ? "warn" : "info");
                     }
                     return;
                 }
@@ -3457,6 +3506,7 @@ public partial class MainWindow : Window
                         message.TryGetProperty("enabled", out var growUpEnabledValue) &&
                         growUpEnabledValue.ValueKind == JsonValueKind.True;
                     account.GrowUpEnabled = growUpEnabled;
+                    RefreshUi();
                     var growUpStatus = GetString(message, "status") ?? string.Empty;
                     var growUpBackendMessage = GetString(message, "message") ?? string.Empty;
                     var growUpBuildingName = GetString(message, "building_name") ?? string.Empty;

@@ -41,6 +41,11 @@ internal sealed class BackendCommand
     public ulong? WoodMillions { get; init; }
     public ulong? SteelMillions { get; init; }
     public ulong? OilMillions { get; init; }
+    /// <summary>Exact amounts in resource units; take precedence over the *Millions fields.</summary>
+    public ulong? FoodAmount { get; init; }
+    public ulong? WoodAmount { get; init; }
+    public ulong? SteelAmount { get; init; }
+    public ulong? OilAmount { get; init; }
     public JsonElement? Accounts { get; init; }
     public JsonElement? FarmPlan { get; init; }
 
@@ -122,6 +127,10 @@ internal sealed class BackendCommand
                 WoodMillions = ReadULong(root, "wood_millions"),
                 SteelMillions = ReadULong(root, "steel_millions"),
                 OilMillions = ReadULong(root, "oil_millions"),
+                FoodAmount = ReadULong(root, "food_amount"),
+                WoodAmount = ReadULong(root, "wood_amount"),
+                SteelAmount = ReadULong(root, "steel_amount"),
+                OilAmount = ReadULong(root, "oil_amount"),
                 Accounts = root.TryGetProperty("accounts", out var bulkAccounts) &&
                            bulkAccounts.ValueKind == JsonValueKind.Array
                     ? bulkAccounts.Clone()
@@ -834,10 +843,10 @@ public sealed class BackendService : IDisposable
         ulong oil;
         try
         {
-            food = ToAmount(command.FoodMillions);
-            wood = ToAmount(command.WoodMillions);
-            steel = ToAmount(command.SteelMillions);
-            oil = ToAmount(command.OilMillions);
+            food = command.FoodAmount ?? ToAmount(command.FoodMillions);
+            wood = command.WoodAmount ?? ToAmount(command.WoodMillions);
+            steel = command.SteelAmount ?? ToAmount(command.SteelMillions);
+            oil = command.OilAmount ?? ToAmount(command.OilMillions);
         }
         catch (OverflowException)
         {
@@ -1523,6 +1532,13 @@ public sealed class BackendService : IDisposable
         private readonly object _autoMailLock = new();
         private bool _autoMailListPending;
         private bool _autoMailOperatorPending;
+        private double _autoMailListSentAt;
+        private double _autoMailOperatorSentAt;
+        private TaskCompletionSource<MailListReply?>? _mailListWaiter;
+        private TaskCompletionSource<MailOperatorResult?>? _mailOperatorWaiter;
+        private const double AutoMailReplyTimeoutSeconds = 15;
+        // The protocol dump does not state a server limit for mail operations; keep batches small.
+        private const int MailClaimBatchSize = 50;
         private readonly Queue<(MailOperatorAction Action, ulong[] MailIds)> _autoMailOperations = new();
         private ulong[] _autoMailIds = Array.Empty<ulong>();
         private double _autoMailNextCheckAt;
@@ -2066,6 +2082,7 @@ public sealed class BackendService : IDisposable
             public int ActivitiesClaimed { get; set; }
             public int MallClaimed { get; set; }
             public int AllianceFortClaims { get; set; }
+            public int MailClaimed { get; set; }
             public List<ResourceGrant> AllianceFortResources { get; } = [];
             public int Errors { get; set; }
             public string? Error { get; set; }
@@ -3413,6 +3430,7 @@ public sealed class BackendService : IDisposable
                     (!force && Monotonic.Now < _autoMailNextCheckAt))
                     return;
                 _autoMailListPending = true;
+                _autoMailListSentAt = Monotonic.Now;
                 _autoMailNextCheckAt = Monotonic.Now + 900;
                 mailIds = _autoMailIds;
             }
@@ -3457,14 +3475,19 @@ public sealed class BackendService : IDisposable
             }
             catch (ProtocolError exception)
             {
-                lock (_autoMailLock)
-                    _autoMailListPending = false;
+                TakeMailListWaiter()?.TrySetResult(null);
                 Log($"Could not decode the mail list: {exception.Message}", "warn");
                 return;
             }
 
-            lock (_autoMailLock)
-                _autoMailListPending = false;
+            // A Reward collect step that is waiting for this reply decides what to claim.
+            var listWaiter = TakeMailListWaiter();
+            if (listWaiter is not null)
+            {
+                listWaiter.TrySetResult(reply);
+                return;
+            }
+
             if (reply.ErrorCode != 0)
             {
                 Log($"The server rejected the mail-list request (error {reply.ErrorCode}).", "warn");
@@ -3491,8 +3514,9 @@ public sealed class BackendService : IDisposable
                 _autoMailOperations.Clear();
                 if (unreadMailIds.Length > 0)
                     _autoMailOperations.Enqueue((MailOperatorAction.Read, unreadMailIds));
-                if (unclaimedMailIds.Length > 0)
-                    _autoMailOperations.Enqueue((MailOperatorAction.Collect, unclaimedMailIds));
+                // Attachments are claimed only while Auto Collect Rewards is on.
+                if (unclaimedMailIds.Length > 0 && AppLog.GiftCollectEnabled)
+                    _autoMailOperations.Enqueue((MailOperatorAction.Extract, unclaimedMailIds));
             }
 
             SendNextAutoMailOperation();
@@ -3511,6 +3535,7 @@ public sealed class BackendService : IDisposable
                     return;
                 operation = _autoMailOperations.Dequeue();
                 _autoMailOperatorPending = true;
+                _autoMailOperatorSentAt = Monotonic.Now;
             }
 
             try
@@ -3533,7 +3558,7 @@ public sealed class BackendService : IDisposable
 
         private void HandleMailOperatorReply(byte[] body)
         {
-            MailOperatorResult reply;
+            MailOperatorResult? reply = null;
             try
             {
                 reply = Protocol.ParseMailOperatorReply(body);
@@ -3542,26 +3567,255 @@ public sealed class BackendService : IDisposable
             {
                 lock (_autoMailLock)
                 {
-                    _autoMailOperatorPending = false;
                     _autoMailOperations.Clear();
                     _autoMailNextCheckAt = Monotonic.Now + 60;
                 }
                 Log($"Could not decode the mail-operation reply: {exception.Message}", "warn");
+            }
+
+            var operatorWaiter = TakeMailOperatorWaiter();
+            if (operatorWaiter is not null)
+            {
+                operatorWaiter.TrySetResult(reply);
+            }
+            else
+            {
+                lock (_autoMailLock)
+                {
+                    if (_autoMailOperations.Count == 0)
+                        _autoMailNextCheckAt = Monotonic.Now + 900;
+                }
+
+                if (reply is not null && reply.ErrorCode != 0)
+                    Log($"The server rejected the mail read/claim request (error {reply.ErrorCode}).", "warn");
+                else if (reply is not null)
+                    Log("Auto Mail operation completed.");
+            }
+            SendNextAutoMailOperation();
+        }
+
+        private TaskCompletionSource<MailListReply?>? TakeMailListWaiter()
+        {
+            lock (_autoMailLock)
+            {
+                var waiter = _mailListWaiter;
+                _mailListWaiter = null;
+                _autoMailListPending = false;
+                return waiter;
+            }
+        }
+
+        private TaskCompletionSource<MailOperatorResult?>? TakeMailOperatorWaiter()
+        {
+            lock (_autoMailLock)
+            {
+                var waiter = _mailOperatorWaiter;
+                _mailOperatorWaiter = null;
+                _autoMailOperatorPending = false;
+                return waiter;
+            }
+        }
+
+        /// <summary>Resets a mail request whose reply never arrived, so the reward cycle cannot hang.</summary>
+        private void ExpireAutoMailRequests()
+        {
+            TaskCompletionSource<MailListReply?>? listWaiter = null;
+            TaskCompletionSource<MailOperatorResult?>? operatorWaiter = null;
+            var listExpired = false;
+            var operatorExpired = false;
+            lock (_autoMailLock)
+            {
+                var now = Monotonic.Now;
+                if (_autoMailListPending && now - _autoMailListSentAt >= AutoMailReplyTimeoutSeconds)
+                {
+                    listExpired = true;
+                    _autoMailListPending = false;
+                    listWaiter = _mailListWaiter;
+                    _mailListWaiter = null;
+                }
+
+                if (_autoMailOperatorPending && now - _autoMailOperatorSentAt >= AutoMailReplyTimeoutSeconds)
+                {
+                    operatorExpired = true;
+                    _autoMailOperatorPending = false;
+                    operatorWaiter = _mailOperatorWaiter;
+                    _mailOperatorWaiter = null;
+                    _autoMailOperations.Clear();
+                    _autoMailNextCheckAt = now + 60;
+                }
+            }
+
+            listWaiter?.TrySetResult(null);
+            operatorWaiter?.TrySetResult(null);
+            if (listExpired)
+                Log("Auto Mail: no mail-list reply within 15 s; resetting the wait.", "warn");
+            if (operatorExpired)
+                Log("Auto Mail: no mail-operation reply within 15 s; resetting the wait.", "warn");
+        }
+
+        /// <summary>
+        /// Requests the mail list for a Reward collect pass and waits for its reply.
+        /// Null means the send failed, the reply timed out, or the pass was shut down.
+        /// </summary>
+        private MailListReply? AwaitMailList(GameClient game)
+        {
+            var completion = new TaskCompletionSource<MailListReply?>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            ulong[] mailIds;
+            var deadline = Monotonic.Now + AutoMailReplyTimeoutSeconds;
+            while (true)
+            {
+                lock (_autoMailLock)
+                {
+                    if (!_autoMailListPending && !_autoMailOperatorPending)
+                    {
+                        mailIds = _autoMailIds;
+                        if (mailIds.Length == 0)
+                            return new MailListReply(0, Array.Empty<AutoMailEntry>());
+                        _autoMailListPending = true;
+                        _autoMailListSentAt = Monotonic.Now;
+                        _mailListWaiter = completion;
+                        break;
+                    }
+                }
+
+                if (_shutdown || Monotonic.Now >= deadline)
+                    return null;
+                Thread.Sleep(100);
+            }
+
+            try
+            {
+                game.Send(Protocol.BuildMailListRequest(mailIds));
+            }
+            catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
+            {
+                ReleaseMailListWaiter(completion);
+                Log($"Could not request the mail list: {exception.Message}", "warn");
+                return null;
+            }
+
+            if (!completion.Task.Wait(TimeSpan.FromSeconds(AutoMailReplyTimeoutSeconds)))
+            {
+                ReleaseMailListWaiter(completion);
+                Log("Mail list reply timed out after 15 s.", "warn");
+                return null;
+            }
+
+            return completion.Task.Result;
+        }
+
+        /// <summary>
+        /// Sends one mail operation for a Reward collect pass and waits for its reply.
+        /// Null means the send failed, the reply timed out, or the pass was shut down.
+        /// </summary>
+        private MailOperatorResult? AwaitMailOperator(GameClient game, ulong[] mailIds, MailOperatorAction action)
+        {
+            var completion = new TaskCompletionSource<MailOperatorResult?>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var deadline = Monotonic.Now + AutoMailReplyTimeoutSeconds;
+            while (true)
+            {
+                lock (_autoMailLock)
+                {
+                    if (!_autoMailListPending && !_autoMailOperatorPending)
+                    {
+                        _autoMailOperatorPending = true;
+                        _autoMailOperatorSentAt = Monotonic.Now;
+                        _mailOperatorWaiter = completion;
+                        break;
+                    }
+                }
+
+                if (_shutdown || Monotonic.Now >= deadline)
+                    return null;
+                Thread.Sleep(100);
+            }
+
+            try
+            {
+                game.Send(Protocol.BuildMailOperatorRequest(mailIds, action));
+            }
+            catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
+            {
+                ReleaseMailOperatorWaiter(completion);
+                Log($"Could not send the mail operation: {exception.Message}", "warn");
+                return null;
+            }
+
+            if (!completion.Task.Wait(TimeSpan.FromSeconds(AutoMailReplyTimeoutSeconds)))
+            {
+                ReleaseMailOperatorWaiter(completion);
+                Log("Mail operation reply timed out after 15 s.", "warn");
+                return null;
+            }
+
+            return completion.Task.Result;
+        }
+
+        private void ReleaseMailListWaiter(TaskCompletionSource<MailListReply?> completion)
+        {
+            lock (_autoMailLock)
+            {
+                if (!ReferenceEquals(_mailListWaiter, completion))
+                    return;
+                _mailListWaiter = null;
+                _autoMailListPending = false;
+            }
+        }
+
+        private void ReleaseMailOperatorWaiter(TaskCompletionSource<MailOperatorResult?> completion)
+        {
+            lock (_autoMailLock)
+            {
+                if (!ReferenceEquals(_mailOperatorWaiter, completion))
+                    return;
+                _mailOperatorWaiter = null;
+                _autoMailOperatorPending = false;
+            }
+        }
+
+        /// <summary>
+        /// Reward collect step: list the mails, then claim attachments in batches.
+        /// Runs only inside a Reward collect pass, which exists only while Auto Collect Rewards is on.
+        /// </summary>
+        private void CollectMailRewards(GameClient game, GiftCollectOutcome outcome)
+        {
+            var list = AwaitMailList(game);
+            if (list is null)
+            {
+                outcome.Errors++;
+                return;
+            }
+            if (list.ErrorCode != 0)
+            {
+                outcome.Errors++;
+                Log($"The server rejected the mail-list request (error {list.ErrorCode}).", "warn");
                 return;
             }
 
-            lock (_autoMailLock)
+            var claimable = list.Mails
+                .Where(mail => mail.HasUnclaimedAttachments)
+                .Select(mail => mail.Id)
+                .Distinct()
+                .ToArray();
+            for (var offset = 0; offset < claimable.Length; offset += MailClaimBatchSize)
             {
-                _autoMailOperatorPending = false;
-                if (_autoMailOperations.Count == 0)
-                    _autoMailNextCheckAt = Monotonic.Now + 900;
-            }
+                if (_shutdown || _game is null || _giftCollectCancelRequested)
+                    return;
 
-            if (reply.ErrorCode != 0)
-                Log($"The server rejected the mail read/claim request (error {reply.ErrorCode}).", "warn");
-            else
-                Log("Auto Mail operation completed.");
-            SendNextAutoMailOperation();
+                var batch = claimable.Skip(offset).Take(MailClaimBatchSize).ToArray();
+                var result = AwaitMailOperator(game, batch, MailOperatorAction.Extract);
+                if (result is null || result.ErrorCode != 0)
+                {
+                    outcome.Errors++;
+                    if (result is not null)
+                        Log($"The server rejected the mail claim request (error {result.ErrorCode}).", "warn");
+                    continue;
+                }
+
+                outcome.MailClaimed += batch.Length;
+            }
         }
 
         private void StartShelterAutomation(GameClient game)
@@ -10922,7 +11176,6 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                RequestAutoMailList(game, force: true);
                 CollectAllianceGifts(game, outcome);
                 if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
                     CollectAllianceFortRewards(game, outcome);
@@ -10930,6 +11183,8 @@ public sealed class BackendService : IDisposable
                     CollectActivityRewards(game, outcome);
                 if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
                     CollectMallRewards(game, outcome);
+                if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
+                    CollectMailRewards(game, outcome);
             }
             catch (Exception exception) when (exception is IOException or SocketException
                                               or ObjectDisposedException or InvalidOperationException)
@@ -10973,18 +11228,19 @@ public sealed class BackendService : IDisposable
                 ["gifts_claimed"] = outcome.GiftsClaimed,
                 ["activities_claimed"] = outcome.ActivitiesClaimed,
                 ["mall_claimed"] = outcome.MallClaimed,
+                ["mail_claimed"] = outcome.MailClaimed,
                 ["alliance_fort_claims"] = outcome.AllianceFortClaims,
                 ["alliance_fort_resources"] = fortResources,
                 ["errors"] = outcome.Errors
             });
 
             var total = outcome.GiftsClaimed + outcome.ActivitiesClaimed + outcome.MallClaimed +
-                        outcome.AllianceFortClaims;
+                        outcome.AllianceFortClaims + outcome.MailClaimed;
             if (total > 0 || outcome.Errors > 0 || outcome.Error is not null)
             {
                 Log($"Reward collect: {outcome.GiftsClaimed} alliance gifts, " +
                     $"{outcome.ActivitiesClaimed} activity rewards, {outcome.MallClaimed} shop rewards, " +
-                    $"{outcome.AllianceFortClaims} Alliance Fort claims" +
+                    $"{outcome.AllianceFortClaims} Alliance Fort claims, {outcome.MailClaimed} mail rewards" +
                     (outcome.Errors > 0 ? $" ({outcome.Errors} failed)" : "") + ".");
             }
         }
@@ -16907,6 +17163,7 @@ public sealed class BackendService : IDisposable
                 string? disconnected = null;
                 while (IsCurrent())
                 {
+                    ExpireAutoMailRequests();
                     (ushort Opcode, byte[] Body) frame;
                     try
                     {

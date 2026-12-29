@@ -1651,7 +1651,7 @@ public partial class MainWindow : Window
         try
         {
             var host = EnsureTelegramBotHost();
-            new TelegramControlSettingsWindow(host.Settings, () => host.RestartAsync()) { Owner = this }.ShowDialog();
+            new TelegramControlSettingsWindow(host.Settings, () => host.RestartAsync(), _accounts) { Owner = this }.ShowDialog();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
         {
@@ -2180,11 +2180,12 @@ public partial class MainWindow : Window
                     var activities = (int)ReadNumber(message, "activities_claimed");
                     var mall = (int)ReadNumber(message, "mall_claimed");
                     var fortClaims = (int)ReadNumber(message, "alliance_fort_claims");
+                    var mailClaims = (int)ReadNumber(message, "mail_claimed");
                     var errors = (int)ReadNumber(message, "errors");
-                    if (gifts + activities + mall + fortClaims > 0 || errors > 0)
+                    if (gifts + activities + mall + fortClaims + mailClaims > 0 || errors > 0)
                     {
                         AddLog(prefix + Localizer.Instance.Format("GiftCollectResult",
-                            account.Name, gifts, activities, mall, fortClaims), errors > 0 ? "warn" : "info");
+                            account.Name, gifts, activities, mall, fortClaims, mailClaims), errors > 0 ? "warn" : "info");
                     }
                     break;
                 }

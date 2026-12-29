@@ -194,6 +194,8 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock Classes="sectionTitle" Text="{loc:Loc Key=AccountsTitle}" VerticalAlignment="Center" />
                 <TextBlock x:Name="AccountsSummary" Grid.Column="1" Classes="caption" Margin="12,1,0,0"
@@ -201,6 +203,12 @@
                 <Button x:Name="AutoTrainingButton" Grid.Column="2" Classes="secondary"
                         Content="{loc:Loc Key=AutoTrainingStart}" ToolTip.Tip="{loc:Loc Key=AutoTrainingTip}"
                         Click="AutoTraining_Click" />
+                <Button x:Name="AutoFarmGroupButton" Grid.Column="3" Classes="secondary" Margin="8,0,0,0"
+                        Content="{loc:Loc Key=AutoFarmGroupStart}" ToolTip.Tip="{loc:Loc Key=AutoFarmGroupTip}"
+                        Click="AutoFarmGroup_Click" />
+                <Button x:Name="GrowUpGroupButton" Grid.Column="4" Classes="secondary" Margin="8,0,0,0"
+                        Content="{loc:Loc Key=GrowUpButton}" ToolTip.Tip="{loc:Loc Key=GrowUpGroupTip}"
+                        Click="GrowUpGroup_Click" />
             </Grid>
 
             <Grid Grid.Row="1" ColumnDefinitions="210,*">

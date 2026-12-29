@@ -27,7 +27,7 @@ public sealed class BackendBridgeTelegramBackend : ITelegramControlBackend, IDis
             _bridge.Send(command);
             return true;
         }
-        catch (InvalidOperationException)
+        catch (Exception exception) when (exception is InvalidOperationException or IOException or ObjectDisposedException)
         {
             return false;
         }

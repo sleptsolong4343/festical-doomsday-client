@@ -78,16 +78,22 @@ public class ProtocolTests
     }
 
     [Fact]
-    public void BuildMailOperatorRequest_EncodesReadAndCollectOperationsForRequestedMailIds()
+    public void BuildMailOperatorRequest_EncodesReadExtractAndCollectOperationsForRequestedMailIds()
     {
         var readFrame = Assert.Single(new Protocol.FrameReader().Feed(
             Protocol.BuildMailOperatorRequest([41, 42, 41], MailOperatorAction.Read)));
+        var extractFrame = Assert.Single(new Protocol.FrameReader().Feed(
+            Protocol.BuildMailOperatorRequest([41, 42], MailOperatorAction.Extract)));
         var collectFrame = Assert.Single(new Protocol.FrameReader().Feed(
             Protocol.BuildMailOperatorRequest([41, 42], MailOperatorAction.Collect)));
 
         Assert.Equal(Protocol.MailOperatorRequest, readFrame.Opcode);
+        Assert.Equal(Protocol.MailOperatorRequest, extractFrame.Opcode);
         Assert.Equal(Protocol.MailOperatorRequest, collectFrame.Opcode);
         Assert.Equal(new ulong[] { 41, 42 }, Protocol.Parse(readFrame.Body)
+            .Where(field => field.Number == 1)
+            .Select(field => field.Varint));
+        Assert.Equal(new ulong[] { 41, 42 }, Protocol.Parse(extractFrame.Body)
             .Where(field => field.Number == 1)
             .Select(field => field.Varint));
         Assert.Equal(new ulong[] { 41, 42 }, Protocol.Parse(collectFrame.Body)
@@ -95,6 +101,8 @@ public class ProtocolTests
             .Select(field => field.Varint));
         Assert.Equal(Protocol.MailOperatorReadFlag,
             Assert.Single(Protocol.Parse(readFrame.Body), field => field.Number == 2).Varint);
+        Assert.Equal(Protocol.MailOperatorExtractFlag,
+            Assert.Single(Protocol.Parse(extractFrame.Body), field => field.Number == 2).Varint);
         Assert.Equal(Protocol.MailOperatorCollectFlag,
             Assert.Single(Protocol.Parse(collectFrame.Body), field => field.Number == 2).Varint);
     }

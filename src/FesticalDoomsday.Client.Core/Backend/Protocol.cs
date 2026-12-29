@@ -860,6 +860,9 @@ public sealed record MailListReply(int ErrorCode, IReadOnlyList<AutoMailEntry> M
 public enum MailOperatorAction : uint
 {
     Read = 1,
+    /// <summary>MailReadFlag.Extract: claim the attachments of a mail. Used for reward claiming.</summary>
+    Extract = 3,
+    /// <summary>MailReadFlag.Collect marks a mail as a favourite; it does not claim rewards.</summary>
     Collect = 6
 }
 
@@ -976,6 +979,7 @@ public static class Protocol
     public const ushort MailOperatorReply = 0x2789;
     public const uint MailOperatorReadFlag = (uint)MailOperatorAction.Read;
     public const uint MailOperatorCollectFlag = (uint)MailOperatorAction.Collect;
+    public const uint MailOperatorExtractFlag = (uint)MailOperatorAction.Extract;
     public const ushort GuildJoinNotice = 0x2744;
     public const ushort GuildQuitNotice = 0x2745;
     public const ushort GuildJoinRequest = 0x2746;
@@ -1927,7 +1931,7 @@ public static class Protocol
     {
         if (mailIds is null || mailIds.Count == 0 || mailIds.Any(id => id == 0))
             throw new ArgumentException("At least one nonzero mail id is required.", nameof(mailIds));
-        if (action is not MailOperatorAction.Read and not MailOperatorAction.Collect)
+        if (action is not MailOperatorAction.Read and not MailOperatorAction.Collect and not MailOperatorAction.Extract)
             throw new ArgumentOutOfRangeException(nameof(action));
 
         const string message = "MsgCL2GSMailOperatorRequest";
