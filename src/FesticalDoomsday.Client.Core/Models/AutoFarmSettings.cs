@@ -1,8 +1,8 @@
 namespace FesticalDoomsday.Client.Models;
 
 /// <summary>
-/// One march of the Auto Farm plan: which resource it gathers and how much
-/// of the march capacity is wanted. The backend chooses its hero and troops.
+/// One march of the Auto Farm plan: which resource it gathers and any manually
+/// pinned heroes. The backend chooses automatic heroes and the full troop load.
 /// </summary>
 public sealed class AutoFarmSlotPlan
 {
@@ -14,20 +14,20 @@ public sealed class AutoFarmSlotPlan
     /// <summary>The level of the farm this slot goes to; 0 means "same as the castle".</summary>
     public uint NodeLevel { get; set; }
 
-    /// <summary>The main hero of the march.</summary>
+    /// <summary>The selected leader, or 0 to choose a gathering hero automatically.</summary>
     public ulong Hero1 { get; set; }
 
-    /// <summary>The second hero of the march; 0 means none.</summary>
+    /// <summary>The selected assistant, or 0 to choose automatically.</summary>
     public ulong Hero2 { get; set; }
 
-    /// <summary>The vehicle of the march; 0 means none.</summary>
+    /// <summary>The vehicle of the march; 0 means automatic composition.</summary>
     public uint VehicleId { get; set; }
 
     public uint TroopId { get; set; }
 
     public ulong TroopCount { get; set; }
 
-    /// <summary>How much of the march's load to fill, from 10 to 100.</summary>
+    /// <summary>Legacy persisted target; Auto Farm now always fills the calculated march capacity.</summary>
     public int TargetPercent { get; set; } = 100;
 
     public void ClearFormation()
@@ -94,7 +94,10 @@ public sealed class AutoFarmSettings
             slot.Enabled = index < enabledSlots;
             if (slot.Resource is < 1 or > 4)
                 slot.Resource = 1;
-            slot.ClearFormation();
+            slot.VehicleId = 0;
+            slot.TroopId = 0;
+            slot.TroopCount = 0;
+            slot.TargetPercent = 100;
         }
     }
 

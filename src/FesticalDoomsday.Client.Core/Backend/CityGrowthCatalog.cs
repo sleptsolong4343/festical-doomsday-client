@@ -243,6 +243,10 @@ public static class CityGrowthPlanner
                 new HashSet<(uint, uint)>());
             if (candidate is null)
                 continue;
+            // A building that the server refused (or whose prerequisite was refused)
+            // must not hold the plan: the next building still gets its turn.
+            if (string.Equals(candidate.Status, "server_blocked", StringComparison.Ordinal))
+                continue;
             if (target.Type == CastleBuildingType ||
                 string.Equals(candidate.Status, "ready", StringComparison.Ordinal))
                 return candidate;

@@ -1,5 +1,5 @@
 using System.Text.Json;
-using FesticalDoomsday.Server.Events;
+using FesticalDoomsday.Client.Services;
 
 namespace FesticalDoomsday.Server.Backend;
 
@@ -21,7 +21,7 @@ public sealed record BackendStatus(
 /// Owns the one in-process backend session and tracks connection state from
 /// its events. Every event is also published to the <see cref="EventHub"/>.
 /// </summary>
-public sealed class BackendHost : IDisposable
+public sealed class BackendHost : ITelegramControlBackend, IDisposable
 {
     private readonly IBackendSession _session;
     private readonly EventHub _events;
@@ -90,6 +90,15 @@ public sealed class BackendHost : IDisposable
             _events.LastEventAtUtc,
             accounts);
     }
+
+    public bool IsConnected(string account)
+    {
+        lock (_stateLock)
+            return _accounts.Any(pair => PathsEqual(pair.Key, account) && pair.Value.Connected);
+    }
+
+    private static bool PathsEqual(string left, string right) =>
+        string.Equals(left, right, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private void OnEventReceived(string line)
     {

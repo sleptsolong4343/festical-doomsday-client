@@ -34,6 +34,12 @@ internal sealed class GameClient : IDisposable
     private readonly Queue<(ushort Opcode, byte[] Body)> _queue = new();
     private readonly byte[] _recvBuffer = new byte[65536];
 
+    // Pushes the caller asked to keep while the login handshake reads frames.
+    private readonly object _retainLock = new();
+    private readonly List<(ushort Opcode, byte[] Body)> _retained = new();
+    private Func<ushort, bool>? _retainFilter;
+    private const int MaxRetainedFrames = 256;
+
     private Socket? _socket;
 
     /// <summary>The socket a Connect is still waiting on, so Close() can end that wait.</summary>
@@ -335,6 +341,7 @@ internal sealed class GameClient : IDisposable
     /// </summary>
     private void NotifyFrame(ushort opcode, byte[] body)
     {
+        RetainIfWanted(opcode, body);
         try
         {
             Learn(opcode, body);
@@ -352,6 +359,43 @@ internal sealed class GameClient : IDisposable
         {
             // OnFrame is a passive observer; its failure must not abort Recv
             // or skip the remaining frames' callbacks.
+        }
+    }
+
+    /// <summary>
+    /// Keep frames matching <paramref name="filter"/> from now on, even when the login or
+    /// handshake reads them and discards them. Take them back with <see cref="TakeRetainedPushes"/>.
+    /// </summary>
+    public void RetainPushes(Func<ushort, bool> filter)
+    {
+        lock (_retainLock)
+        {
+            _retained.Clear();
+            _retainFilter = filter;
+        }
+    }
+
+    /// <summary>Stop retaining and return the frames kept so far, in arrival order.</summary>
+    public List<(ushort Opcode, byte[] Body)> TakeRetainedPushes()
+    {
+        lock (_retainLock)
+        {
+            _retainFilter = null;
+            var kept = new List<(ushort Opcode, byte[] Body)>(_retained);
+            _retained.Clear();
+            return kept;
+        }
+    }
+
+    private void RetainIfWanted(ushort opcode, byte[] body)
+    {
+        lock (_retainLock)
+        {
+            if (_retainFilter is null || !_retainFilter(opcode))
+                return;
+            if (_retained.Count >= MaxRetainedFrames)
+                _retained.RemoveAt(0);
+            _retained.Add((opcode, body));
         }
     }
 

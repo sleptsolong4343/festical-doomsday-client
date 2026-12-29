@@ -32,6 +32,8 @@
     <!-- Language picker flags; the same images the Avalonia window shows. -->
     <Resource Include="..\FesticalDoomsday.Client\Assets\Flags\*.png"
               Link="Flags\%(Filename)%(Extension)" />
+    <Resource Include="..\FesticalDoomsday.Client\Assets\portraits\hero\*.png"
+              Link="Assets\portraits\hero\%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

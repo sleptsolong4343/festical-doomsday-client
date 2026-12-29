@@ -1,6 +1,6 @@
 using System.Threading.Channels;
 
-namespace FesticalDoomsday.Server.Events;
+namespace FesticalDoomsday.Client.Services;
 
 /// <summary>One live subscriber of backend events.</summary>
 public sealed class EventSubscription : IDisposable

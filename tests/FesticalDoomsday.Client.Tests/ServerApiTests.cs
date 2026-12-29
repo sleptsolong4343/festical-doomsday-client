@@ -13,7 +13,6 @@ using FesticalDoomsday.Client.Services;
 using FesticalDoomsday.Server;
 using FesticalDoomsday.Server.Api;
 using FesticalDoomsday.Server.Backend;
-using FesticalDoomsday.Server.Telegram;
 
 namespace FesticalDoomsday.Client.Tests;
 

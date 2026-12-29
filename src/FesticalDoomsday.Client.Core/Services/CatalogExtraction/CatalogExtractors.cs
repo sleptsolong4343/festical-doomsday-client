@@ -560,6 +560,234 @@ public static class CatalogExtractors
             $"Exported {sorted.Count} city buildings to {outputPath}");
     }
 
+    // ------------------------------------------------------------- shelter areas
+
+    private const long ShelterNeverUnlocks = 99;
+
+    /// <summary>
+    /// Shelter grid rules for automatic placement: buildable tiles from
+    /// <c>gameconfig_default_landform</c> (castle level and per-NoobId fog),
+    /// the fogs those tiles reference from <c>gameconfig_guide_fog</c> and the
+    /// resource-priced city tasks from <c>gameconfig_task_city</c>.
+    /// </summary>
+    public static string ExtractShelterAreas(string bundleDirectory, string outputPath)
+    {
+        var landRows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_default_landform_[0-9]*.ab"));
+        var fogRows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_guide_fog_[0-9]*.ab"));
+        var taskRows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_task_city_[0-9]*.ab"));
+        foreach (var row in landRows)
+            BundleTableReader.RequireFields(row, "landform", "X", "Y", "Unlock", "UnlockGuide");
+        foreach (var row in fogRows)
+            BundleTableReader.RequireFields(row, "guide fog", "FogId", "GuideStep", "AutoUnlock", "LastFog");
+        foreach (var row in taskRows)
+            BundleTableReader.RequireFields(row, "city task", "TaskId", "Cost");
+
+        var tiles = new List<(long X, long Y, long Unlock, Dictionary<long, long> Fogs)>();
+        var seenTiles = new HashSet<(long, long)>();
+        var noobIds = new SortedSet<long>();
+        foreach (var row in landRows)
+        {
+            var (x, y, unlock) = (Int(row, "X"), Int(row, "Y"), Int(row, "Unlock"));
+            if (!seenTiles.Add((x, y)))
+                throw new InvalidOperationException($"Duplicate landform tile ({x}, {y}).");
+            if (unlock >= ShelterNeverUnlocks)
+                continue;
+            var fogs = new Dictionary<long, long>();
+            foreach (var entry in List(row, "UnlockGuide"))
+            {
+                var pair = BundleTableReader.AsList(entry).Select(BundleTableReader.ToInt64).ToList();
+                if (pair.Count != 2)
+                    throw new InvalidOperationException("Unexpected landform UnlockGuide entry shape.");
+                fogs[pair[0]] = pair[1];
+                noobIds.Add(pair[0]);
+            }
+
+            tiles.Add((x, y, unlock, fogs));
+        }
+
+        if (tiles.Count == 0)
+            throw new InvalidOperationException("The landform table has no unlockable tiles.");
+
+        var referencedFogs = tiles.SelectMany(tile => tile.Fogs.Values)
+            .Where(fog => fog != 0 && fog != 999)
+            .ToHashSet();
+        var fogArray = new JsonArray();
+        foreach (var row in fogRows.OrderBy(row => Int(row, "FogId")))
+        {
+            var fogId = Int(row, "FogId");
+            if (!referencedFogs.Remove(fogId))
+                continue;
+            fogArray.Add(new JsonObject
+            {
+                ["id"] = fogId,
+                ["guideStep"] = Int(row, "GuideStep"),
+                ["autoUnlock"] = Int(row, "AutoUnlock"),
+                ["lastFog"] = Int(row, "LastFog")
+            });
+        }
+
+        if (referencedFogs.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"Landform references fogs missing from guide_fog: {string.Join(", ", referencedFogs.Order())}.");
+        }
+
+        var cells = new JsonArray();
+        foreach (var tile in tiles.OrderBy(tile => tile.X).ThenBy(tile => tile.Y))
+        {
+            var cell = new JsonArray(tile.X, tile.Y, tile.Unlock);
+            foreach (var noobId in noobIds)
+                cell.Add((JsonNode)tile.Fogs.GetValueOrDefault(noobId, 999));
+            cells.Add((JsonNode)cell);
+        }
+
+        var costTasks = new JsonArray();
+        foreach (var row in taskRows.OrderBy(row => Int(row, "TaskId")))
+        {
+            var costs = new JsonArray();
+            foreach (var entry in List(row, "Cost"))
+            {
+                var values = BundleTableReader.AsList(entry).Select(BundleTableReader.ToInt64).ToList();
+                if (values.Count != 3 || values[0] < 0 || values[1] <= 0 || values[2] <= 0)
+                    throw new InvalidOperationException("Unexpected city task Cost entry shape.");
+                costs.Add((JsonNode)new JsonArray(values[0], values[1], values[2]));
+            }
+
+            if (costs.Count > 0)
+                costTasks.Add((JsonNode)new JsonObject { ["taskId"] = Int(row, "TaskId"), ["cost"] = costs });
+        }
+
+        var payload = new JsonObject
+        {
+            ["schemaVersion"] = 1,
+            ["noobIds"] = new JsonArray(noobIds.Select(id => (JsonNode)id).ToArray()),
+            ["fogs"] = fogArray,
+            ["costTasks"] = costTasks,
+            ["cells"] = cells
+        };
+        return Write(outputPath, payload,
+            $"Exported {cells.Count} shelter tiles and {fogArray.Count} fog areas to {outputPath}");
+    }
+
+    // ------------------------------------------------------------- shelter chessboard
+
+    private const long CityTaskCleanGarbage = 7;
+    private const long ChessFunctionKsBattle = 5;
+
+    /// <summary>
+    /// The newbie chessboard that keeps the shelter fog closed for some NoobIds:
+    /// cells in walking order from <c>gameconfig_chessboard</c>, the zone
+    /// conditions from <c>gameconfig_chessboard_zone</c>, the function types
+    /// (and KS battle stage ids) from <c>gameconfig_chessboard_function</c> and the ruin-clearing city
+    /// tasks from <c>gameconfig_task_city</c>.
+    /// </summary>
+    public static string ExtractChessboard(string bundleDirectory, string outputPath)
+    {
+        var cellRows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_chessboard_[0-9]*.ab"));
+        var zoneRows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_chessboard_zone_[0-9]*.ab"));
+        var functionRows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_chessboard_function_[0-9]*.ab"));
+        var taskRows = BundleTableReader.TableRows(
+            BundleTableReader.OneBundle(bundleDirectory, "gameconfig_task_city_[0-9]*.ab"));
+        foreach (var row in cellRows)
+            BundleTableReader.RequireFields(row, "chessboard", "NoobId", "Id", "NextId", "FunctionId");
+        foreach (var row in zoneRows)
+            BundleTableReader.RequireFields(row, "chessboard zone", "NoobId", "Id", "ConditionFunction");
+        foreach (var row in functionRows)
+            BundleTableReader.RequireFields(row, "chessboard function", "FunctionId", "Type");
+        foreach (var row in taskRows)
+            BundleTableReader.RequireFields(row, "city task", "TaskId", "Type", "Cost");
+
+        var boards = new JsonArray();
+        var usedFunctions = new SortedSet<long>();
+        foreach (var group in cellRows.GroupBy(row => Int(row, "NoobId")).OrderBy(group => group.Key))
+        {
+            var byId = group.ToDictionary(row => Int(row, "Id"));
+            var followers = group.Select(row => Int(row, "NextId")).ToHashSet();
+            List<long> Walk(long head)
+            {
+                var chain = new List<long>();
+                var visited = new HashSet<long>();
+                for (var id = head; byId.ContainsKey(id) && visited.Add(id); id = Int(byId[id], "NextId"))
+                    chain.Add(id);
+                return chain;
+            }
+
+            // Some variants carry a second, short side chain; the walked board is the long one.
+            var path = byId.Keys.Where(id => !followers.Contains(id)).Select(Walk)
+                .OrderByDescending(chain => chain.Count)
+                .FirstOrDefault()
+                ?? throw new InvalidOperationException($"Chessboard {group.Key} has no first cell.");
+
+            var cells = new JsonArray();
+            foreach (var id in path)
+            {
+                var cell = new JsonArray((JsonNode)id);
+                foreach (var functionId in List(byId[id], "FunctionId").Select(BundleTableReader.ToInt64))
+                {
+                    cell.Add((JsonNode)functionId);
+                    usedFunctions.Add(functionId);
+                }
+
+                cells.Add((JsonNode)cell);
+            }
+
+            var zones = new JsonArray();
+            foreach (var row in zoneRows
+                         .Where(row => Int(row, "NoobId") == group.Key && Int(row, "Id") > 0)
+                         .OrderBy(row => Int(row, "Id")))
+            {
+                zones.Add((JsonNode)new JsonArray(Int(row, "Id"), Int(row, "ConditionFunction")));
+            }
+
+            boards.Add((JsonNode)new JsonObject { ["noobId"] = group.Key, ["cells"] = cells, ["zones"] = zones });
+        }
+
+        if (boards.Count == 0)
+            throw new InvalidOperationException("The chessboard table is empty.");
+
+        // A function id repeats per plan; a type the plans disagree on is written as -1 (never automated).
+        var functionsById = functionRows.GroupBy(row => Int(row, "FunctionId")).ToDictionary(group => group.Key);
+        var functions = new JsonArray();
+        foreach (var functionId in usedFunctions)
+        {
+            var rows = functionsById.GetValueOrDefault(functionId)?.ToList() ?? [];
+            var type = rows.Select(row => Int(row, "Type")).Distinct().ToList() is [var only] ? only : -1;
+            var entry = new JsonArray(functionId, type);
+            // A KS battle function carries [stage id, reward id] in Data1.
+            if (type == ChessFunctionKsBattle && rows
+                    .Select(row => List(row, "Data1").Select(BundleTableReader.ToInt64).FirstOrDefault())
+                    .Distinct().ToList() is [> 0 and var stageId])
+            {
+                entry.Add((JsonNode)stageId);
+            }
+
+            functions.Add((JsonNode)entry);
+        }
+
+        var cleanTasks = new JsonArray();
+        foreach (var row in taskRows.OrderBy(row => Int(row, "TaskId")))
+        {
+            if (Int(row, "Type") == CityTaskCleanGarbage && !List(row, "Cost").Any())
+                cleanTasks.Add((JsonNode)Int(row, "TaskId"));
+        }
+
+        var payload = new JsonObject
+        {
+            ["schemaVersion"] = 1,
+            ["boards"] = boards,
+            ["functions"] = functions,
+            ["cleanTasks"] = cleanTasks
+        };
+        return Write(outputPath, payload,
+            $"Exported {boards.Count} chessboards and {cleanTasks.Count} ruin tasks to {outputPath}");
+    }
+
     // ------------------------------------------------------------- personal science
 
     /// <summary>

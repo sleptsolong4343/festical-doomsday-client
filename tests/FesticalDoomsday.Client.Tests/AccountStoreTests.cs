@@ -123,6 +123,8 @@ public class AccountStoreTests
             File.WriteAllText(planPath, """{"plans": BROKEN""");
             var store = new AutoFarmPlanStore(planPath);
             var settings = new AutoFarmSettings { Enabled = true };
+            settings.Slots[0].Hero1 = 1018;
+            settings.Slots[0].Hero2 = 1013;
             settings.Slots[0].TroopCount = 42;
 
             store.Save(Path.Combine(directory, "a.json"), settings);
@@ -131,7 +133,9 @@ public class AccountStoreTests
             var reloaded = new AutoFarmSettings();
             Assert.True(new AutoFarmPlanStore(planPath).LoadInto(Path.Combine(directory, "a.json"), reloaded));
             Assert.True(reloaded.Enabled);
-            Assert.Equal(42UL, reloaded.Slots[0].TroopCount);
+            Assert.Equal(1018UL, reloaded.Slots[0].Hero1);
+            Assert.Equal(1013UL, reloaded.Slots[0].Hero2);
+            Assert.Equal(0UL, reloaded.Slots[0].TroopCount);
         }
         finally
         {
@@ -301,6 +305,60 @@ public class AccountStoreTests
             Assert.Equal("instant", reloaded.AllianceHelpMode);
             Assert.True(reloaded.BountyAutoEnabled);
             Assert.True(reloaded.RefineryAutoEnabled);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AutoFarmPlanStore_LegacyTroopCountIsClearedButHeroPairIsPreserved()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var planPath = Path.Combine(directory, "autofarm.json");
+        var accountPath = Path.Combine(directory, "account.json");
+        try
+        {
+            var accountKey = AutoFarmPlanStore.KeyFor(accountPath);
+            File.WriteAllText(planPath, System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 1,
+                plans = new Dictionary<string, object>
+                {
+                    [accountKey] = new
+                    {
+                        enabled = true,
+                        slots = new[]
+                        {
+                            new
+                            {
+                                index = 0, enabled = true, resource = 1, node_level = 7,
+                                hero1 = 1018, hero2 = 1013, vehicle_id = 0,
+                                troop_id = 113, troop_count = 11000, target_percent = 60
+                            }
+                        }
+                    }
+                }
+            }));
+
+            var settings = new AutoFarmSettings();
+            Assert.True(new AutoFarmPlanStore(planPath).LoadInto(accountKey, settings));
+
+            Assert.Equal(1018UL, settings.Slots[0].Hero1);
+            Assert.Equal(1013UL, settings.Slots[0].Hero2);
+            Assert.Equal(0u, settings.Slots[0].TroopId);
+            Assert.Equal(0UL, settings.Slots[0].TroopCount);
+            Assert.Equal(100, settings.Slots[0].TargetPercent);
+
+            var store = new AutoFarmPlanStore(planPath);
+            store.Save(accountKey, settings);
+            using var document = JsonDocument.Parse(File.ReadAllText(planPath));
+            var storedSlot = document.RootElement.GetProperty("plans").GetProperty(accountKey)
+                .GetProperty("slots")[0];
+            Assert.Equal(0, storedSlot.GetProperty("troop_count").GetInt32());
+            Assert.Equal(0, storedSlot.GetProperty("troop_id").GetInt32());
         }
         finally
         {

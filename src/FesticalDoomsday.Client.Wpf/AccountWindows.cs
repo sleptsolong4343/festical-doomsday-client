@@ -1,11 +1,14 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Globalization;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Resources;
 using FesticalDoomsday.Client.Backend;
 using FesticalDoomsday.Client.Models;
 using FesticalDoomsday.Client.Services;
@@ -1114,20 +1117,14 @@ public sealed class AutoFarmWindow : AccountWindow
         private readonly CheckBox _enabled;
         private readonly ComboBox _resource;
         private readonly TextBox _level;
-        private readonly ComboBox _hero1;
-        private readonly ComboBox _hero2;
-        private readonly ComboBox _troop;
-        private readonly TextBox _count;
-        private readonly ComboBox _vehicle;
-        private readonly TextBox _percent;
+        private readonly Button _hero1;
+        private readonly Button _hero2;
+        private readonly Popup _hero1Popup;
+        private readonly Popup _hero2Popup;
         private readonly TextBlock _resourceLabel = new();
         private readonly TextBlock _levelLabel = new();
         private readonly TextBlock _hero1Label = new();
         private readonly TextBlock _hero2Label = new();
-        private readonly TextBlock _troopLabel = new();
-        private readonly TextBlock _countLabel = new();
-        private readonly TextBlock _vehicleLabel = new();
-        private readonly TextBlock _percentLabel = new();
         private readonly TextBlock _slotLabel = new();
         private readonly Button _recall;
         private readonly Button _resume;
@@ -1142,33 +1139,32 @@ public sealed class AutoFarmWindow : AccountWindow
             _account = account;
             Root = Panel(new StackPanel(), new Thickness(12));
             var grid = new Grid();
-            foreach (var width in new[] { 70d, 170d, 100d, 105d, 90d, 90d })
+            foreach (var width in new[] { 70d, 150d, 90d, 170d, 170d, 90d, 90d })
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width) });
             _enabled = new CheckBox { IsChecked = plan.Enabled, VerticalAlignment = VerticalAlignment.Center, Content = $"#{index + 1}" };
             Add(grid, _enabled, 0);
             _resource = new ComboBox { ItemsSource = new[] { new ResourceOption(Localizer.Instance["FoodLabel"], 1u), new ResourceOption(Localizer.Instance["WoodLabel"], 2u), new ResourceOption(Localizer.Instance["SteelLabel"], 3u), new ResourceOption(Localizer.Instance["OilLabel"], 4u) }, DisplayMemberPath = nameof(ResourceOption.Name), SelectedValuePath = nameof(ResourceOption.Value), SelectedValue = plan.Resource };
-            AddField(grid, _resource, 1, _resourceLabel, Localizer.Instance["AutoFarmResourceField"]);
             _level = NumberBox(plan.NodeLevel);
-            AddField(grid, _level, 2, _levelLabel, Localizer.Instance["AutoFarmNodeLevel"]);
-            _percent = NumberBox(plan.TargetPercent);
-            AddField(grid, _percent, 3, _percentLabel, Localizer.Instance["AutoFarmTarget"]);
-            _hero1 = SelectionBox();
-            _hero2 = SelectionBox();
-            _troop = SelectionBox();
-            _count = NumberBox(plan.TroopCount);
-            _vehicle = SelectionBox();
+            _hero1 = HeroSelectorButton();
+            _hero2 = HeroSelectorButton();
+            _hero1Popup = CreateHeroPopup(_hero1);
+            _hero2Popup = CreateHeroPopup(_hero2);
             _recall = new Button { Content = Localizer.Instance["AutoFarmRecall"], Padding = new Thickness(7, 5, 7, 5), Margin = new Thickness(2) };
             _recall.Click += (_, _) => actionRequested(new FarmWindowCommand("farm_recall", index));
-            Add(grid, _recall, 4);
             _resume = new Button { Content = Localizer.Instance["AutoFarmResume"], Padding = new Thickness(7, 5, 7, 5), Margin = new Thickness(2) };
             _resume.Click += (_, _) => actionRequested(new FarmWindowCommand("farm_resume", index));
-            Add(grid, _resume, 5);
             var stack = (StackPanel)Root.Child;
             _slotLabel.Text = Localizer.Instance.Format("AutoFarmSlotLabel", index + 1);
             _slotLabel.Foreground = (Brush)Application.Current.FindResource("MutedBrush");
             _slotLabel.FontSize = 10;
             _slotLabel.Margin = new Thickness(0, 0, 0, 5);
             stack.Children.Add(_slotLabel);
+            AddField(grid, _resource, 1, _resourceLabel, Localizer.Instance["AutoFarmResourceField"]);
+            AddField(grid, _level, 2, _levelLabel, Localizer.Instance["AutoFarmNodeLevel"]);
+            AddField(grid, _hero1, 3, _hero1Label, Localizer.Instance["AutoFarmHeroOneId"]);
+            AddField(grid, _hero2, 4, _hero2Label, Localizer.Instance["AutoFarmHeroTwoId"]);
+            Add(grid, _recall, 5);
+            Add(grid, _resume, 6);
             stack.Children.Add(grid);
         }
 
@@ -1176,18 +1172,8 @@ public sealed class AutoFarmWindow : AccountWindow
 
         public void RefreshRoster()
         {
-            RefreshChoices(_hero1, _account.FarmHeroes.Select(hero =>
-                new SelectionOption(hero.Line, hero.Id)), _plan.Hero1);
-            RefreshChoices(_hero2, _account.FarmHeroes.Select(hero =>
-                new SelectionOption(hero.Line, hero.Id)), _plan.Hero2);
-            RefreshChoices(_troop, _account.FarmArmy.Where(troop => !troop.IsVehicle).Select(troop =>
-                new SelectionOption(troop.Line, troop.Id)), _plan.TroopId);
-            // Troop vehicles first (consumable stacks), then the permanent
-            // special (Custom Hub) vehicles last.
-            RefreshChoices(_vehicle, _account.FarmArmy.Where(troop => troop.IsVehicle).Select(troop =>
-                    new SelectionOption(troop.Line, troop.Id))
-                .Concat(_account.FarmSpecialVehicles.Select(vehicle =>
-                    new SelectionOption(vehicle.Line, vehicle.Id))), _plan.VehicleId);
+            _hero1.Content = HeroSelectorContent(_plan.Hero1);
+            _hero2.Content = HeroSelectorContent(_plan.Hero2);
         }
 
         public void ShowSlotState(FarmSlotState? state)
@@ -1226,10 +1212,6 @@ public sealed class AutoFarmWindow : AccountWindow
             _levelLabel.Text = Localizer.Instance["AutoFarmNodeLevel"];
             _hero1Label.Text = Localizer.Instance["AutoFarmHeroOneId"];
             _hero2Label.Text = Localizer.Instance["AutoFarmHeroTwoId"];
-            _troopLabel.Text = Localizer.Instance["AutoFarmTroopId"];
-            _countLabel.Text = Localizer.Instance["AutoFarmCount"];
-            _vehicleLabel.Text = Localizer.Instance["AutoFarmVehicleId"];
-            _percentLabel.Text = Localizer.Instance["AutoFarmTarget"];
             _slotLabel.Text = Localizer.Instance.Format("AutoFarmSlotLabel", Index + 1);
             _recall.Content = Localizer.Instance["AutoFarmRecall"];
             _resume.Content = Localizer.Instance["AutoFarmResume"];
@@ -1243,40 +1225,154 @@ public sealed class AutoFarmWindow : AccountWindow
             _plan.Enabled = _enabled.IsChecked == true;
             _plan.Resource = resource;
             _plan.NodeLevel = Parse<uint>(_level, Localizer.Instance["AutoFarmNodeLevel"]);
-            _plan.ClearFormation();
-            _plan.TargetPercent = (int)Parse<uint>(_percent, Localizer.Instance["AutoFarmTarget"]);
+            _plan.VehicleId = 0;
+            _plan.TroopId = 0;
+            _plan.TroopCount = 0;
+            _plan.TargetPercent = 100;
         }
 
-        private static ComboBox SelectionBox() => new()
+        private Button HeroSelectorButton()
         {
-            DisplayMemberPath = nameof(SelectionOption.Name),
-            SelectedValuePath = nameof(SelectionOption.Value),
-            Padding = new Thickness(5, 4, 5, 4),
-            Margin = new Thickness(2)
+            var button = new Button
+            {
+                Padding = new Thickness(5, 3, 5, 3),
+                Margin = new Thickness(2),
+                MinHeight = 48,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
+            button.Click += (_, _) =>
+            {
+                var popup = ReferenceEquals(button, _hero1) ? _hero1Popup : _hero2Popup;
+                popup.Child = HeroPopupContent(ReferenceEquals(button, _hero2), popup);
+                popup.IsOpen = true;
+            };
+            return button;
+        }
+
+        private Popup CreateHeroPopup(Button target) => new()
+        {
+            PlacementTarget = target,
+            Placement = PlacementMode.Bottom,
+            StaysOpen = false,
+            AllowsTransparency = true
         };
 
-        private static void RefreshChoices(ComboBox combo, IEnumerable<SelectionOption> options, ulong selected)
+        private UIElement HeroPopupContent(bool assistant, Popup popup)
         {
-            // Preserve the user's current (possibly unsaved) pick when it
-            // still exists in the refreshed roster.
-            var current = combo.SelectedValue as ulong?;
-            var choices = new List<SelectionOption> { new(Localizer.Instance["AutoFarmNone"], 0) };
-            choices.AddRange(options);
-            if (selected > 0 && choices.All(choice => choice.Value != selected))
-                choices.Add(new SelectionOption(Localizer.Instance.Format("FarmSlotNotInRoster", selected), selected));
-            combo.ItemsSource = choices;
-            combo.SelectedValue = current is { } currentValue && choices.Any(choice => choice.Value == currentValue)
-                ? currentValue
-                : selected;
-            if (combo.SelectedIndex < 0)
-                combo.SelectedIndex = 0;
+            var choices = new WrapPanel { Width = 360 };
+            var auto = HeroOption(null, assistant, popup);
+            choices.Children.Add(auto);
+            foreach (var hero in _account.FarmHeroes)
+                choices.Children.Add(HeroOption(hero, assistant, popup));
+            var currentId = assistant ? _plan.Hero2 : _plan.Hero1;
+            if (currentId != 0 && _account.FarmHeroes.All(hero => hero.Id != currentId))
+                choices.Children.Add(HeroOption(new AutoFarmHeroRow { Id = currentId }, assistant, popup));
+
+            return new Border
+            {
+                Background = (Brush)Application.Current.FindResource("CardBrush"),
+                BorderBrush = (Brush)Application.Current.FindResource("LineBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8),
+                Child = new ScrollViewer { Content = choices, MaxHeight = 340, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
+            };
         }
 
-        private static T SelectedNumber<T>(ComboBox combo) where T : struct
+        private Button HeroOption(AutoFarmHeroRow? hero, bool assistant, Popup popup)
         {
-            if (combo.SelectedValue is null)
-                return default;
-            return (T)Convert.ChangeType(combo.SelectedValue, typeof(T), CultureInfo.InvariantCulture);
+            var button = new Button { Width = 84, Height = 96, Margin = new Thickness(2), Padding = new Thickness(3) };
+            var content = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+            if (hero is null)
+            {
+                content.Children.Add(new TextBlock { Text = "⚙", FontSize = 25, HorizontalAlignment = HorizontalAlignment.Center });
+                content.Children.Add(new TextBlock { Text = Localizer.Instance["AutoFarmNodeLevelAuto"], FontSize = 9, HorizontalAlignment = HorizontalAlignment.Center });
+            }
+            else
+            {
+                var image = HeroPortrait(hero.Id);
+                content.Children.Add(image is null
+                    ? new TextBlock { Text = "◉", FontSize = 24, HorizontalAlignment = HorizontalAlignment.Center }
+                    : new Image { Source = image, Width = 42, Height = 42, Stretch = System.Windows.Media.Stretch.UniformToFill });
+                content.Children.Add(new TextBlock
+                {
+                    Text = FarmNameBook.Hero(hero.Id) ?? $"#{hero.Id}",
+                    FontSize = 8,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    HorizontalAlignment = HorizontalAlignment.Center
+                });
+                var gatherer = AutoFarmCompositionPlanner.IsGatherer(new HeroRecord { Id = hero.Id, Level = hero.Level });
+                content.Children.Add(new TextBlock
+                {
+                    Text = $"Lv {hero.Level}" + (gatherer ? $" · {Localizer.Instance["AutoFarmGathererBadge"]}" : string.Empty),
+                    FontSize = 8,
+                    Foreground = (Brush)Application.Current.FindResource(gatherer ? "AccentBrush" : "MutedBrush"),
+                    HorizontalAlignment = HorizontalAlignment.Center
+                });
+                var otherHero = assistant ? _plan.Hero1 : _plan.Hero2;
+                var claimedElsewhere = _account.AutoFarm.Slots
+                    .Where((_, slotIndex) => slotIndex != Index)
+                    .Any(slot => slot.Enabled && (slot.Hero1 == hero.Id || slot.Hero2 == hero.Id));
+                button.IsEnabled = hero.Id == otherHero ? false : !claimedElsewhere;
+                button.ToolTip = hero.Line + (gatherer ? $" · {Localizer.Instance["AutoFarmGathererBadge"]}" : string.Empty);
+            }
+
+            button.Content = content;
+            button.Click += (_, _) =>
+            {
+                if (assistant)
+                    _plan.Hero2 = hero?.Id ?? 0;
+                else
+                    _plan.Hero1 = hero?.Id ?? 0;
+                popup.IsOpen = false;
+                RefreshRoster();
+            };
+            return button;
+        }
+
+        private UIElement HeroSelectorContent(ulong heroId)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var image = heroId == 0 ? null : HeroPortrait(heroId);
+            row.Children.Add(image is null
+                ? new TextBlock { Text = heroId == 0 ? "⚙" : "◉", FontSize = 20, VerticalAlignment = VerticalAlignment.Center }
+                : new Image { Source = image, Width = 34, Height = 34, Stretch = System.Windows.Media.Stretch.UniformToFill });
+            row.Children.Add(new TextBlock
+            {
+                Text = heroId == 0
+                    ? Localizer.Instance["AutoFarmNodeLevelAuto"]
+                    : FarmNameBook.Hero(heroId) ?? $"#{heroId}",
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            return row;
+        }
+
+        private static BitmapImage? HeroPortrait(ulong heroId)
+        {
+            StreamResourceInfo? resource;
+            try
+            {
+                resource = Application.GetResourceStream(new Uri(
+                    $"/FesticalDoomsdayClient.Wpf;component/Assets/portraits/hero/hero_{heroId}.png", UriKind.Relative));
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+            if (resource is null)
+                return null;
+            using (resource.Stream)
+            {
+                var image = new BitmapImage();
+                image.BeginInit();
+                image.CacheOption = BitmapCacheOption.OnLoad;
+                image.StreamSource = resource.Stream;
+                image.EndInit();
+                image.Freeze();
+                return image;
+            }
         }
 
         private static T Parse<T>(TextBox box, string field) where T : struct, IParsable<T>

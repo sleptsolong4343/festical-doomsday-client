@@ -1,17 +1,16 @@
 using System.IO;
-using System.Net.Http;
-using System.Net.Http.Json;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using FesticalDoomsday.Client.Services;
 
 namespace FesticalDoomsday.Client.Wpf;
 
 public sealed class TelegramControlSettingsWindow : Window
 {
-    private readonly TextBox _serverUrl = new() { Text = "http://127.0.0.1:5000" };
-    private readonly TextBox _apiKey = new() { ToolTip = "API key (if configured)" };
+    private readonly TelegramControlSettingsStore _settingsStore;
+    private readonly Func<Task> _restartBot;
     private readonly TextBox _botToken = new() { ToolTip = "Leave empty to keep the saved token" };
     private readonly TextBox _superAdmins = new() { ToolTip = "Telegram user IDs separated by commas" };
     private readonly TextBox _groups = new() { AcceptsReturn = true, MinHeight = 130,
@@ -19,8 +18,10 @@ public sealed class TelegramControlSettingsWindow : Window
     private readonly CheckBox _disableBot = new() { Content = "Disable the Telegram bot", Margin = new Thickness(0, 6, 0, 0) };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
 
-    public TelegramControlSettingsWindow()
+    public TelegramControlSettingsWindow(TelegramControlSettingsStore settingsStore, Func<Task> restartBot)
     {
+        _settingsStore = settingsStore;
+        _restartBot = restartBot;
         Title = "Telegram bot settings";
         Width = 560;
         Height = 700;
@@ -33,8 +34,6 @@ public sealed class TelegramControlSettingsWindow : Window
         var content = new StackPanel { Margin = new Thickness(20) };
         content.Children.Add(new TextBlock { Text = "Telegram management bot", FontSize = 20,
             FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 8) });
-        AddField(content, "Server API URL", _serverUrl);
-        AddField(content, "Server API key", _apiKey);
         AddField(content, "Bot token", _botToken);
         content.Children.Add(_disableBot);
         AddField(content, "SuperAdmin Telegram user IDs (comma-separated)", _superAdmins);
@@ -42,8 +41,8 @@ public sealed class TelegramControlSettingsWindow : Window
         content.Children.Add(_status);
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
-        var load = new Button { Content = "Load from server", MinWidth = 130, Margin = new Thickness(0, 0, 8, 0) };
-        load.Click += async (_, _) => await LoadSettings();
+        var load = new Button { Content = "Load from file", MinWidth = 130, Margin = new Thickness(0, 0, 8, 0) };
+        load.Click += (_, _) => LoadSettings();
         var save = new Button { Content = "Save settings", MinWidth = 120, Margin = new Thickness(0, 0, 8, 0) };
         save.Click += async (_, _) => await SaveSettings();
         var close = new Button { Content = "Close", MinWidth = 80 };
@@ -53,6 +52,7 @@ public sealed class TelegramControlSettingsWindow : Window
         buttons.Children.Add(close);
         content.Children.Add(buttons);
         Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = content };
+        LoadSettings();
     }
 
     private static void AddField(Panel panel, string label, Control field)
@@ -62,30 +62,21 @@ public sealed class TelegramControlSettingsWindow : Window
         panel.Children.Add(field);
     }
 
-    private async Task LoadSettings()
+    private void LoadSettings()
     {
         try
         {
-            using var client = CreateClient();
-            using var response = await client.GetAsync(BuildUri("/api/v1/telegram/config"));
-            response.EnsureSuccessStatusCode();
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
-            var root = document.RootElement;
-            _superAdmins.Text = root.TryGetProperty("superAdminIds", out var admins)
-                ? string.Join(",", admins.EnumerateArray().Select(value => value.GetInt64())) : string.Empty;
-            var lines = new List<string>();
-            if (root.TryGetProperty("groupManagerIds", out var groups) && groups.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var group in groups.EnumerateObject())
-                    lines.Add(group.Name + "=" + string.Join(",", group.Value.EnumerateArray().Select(value => value.GetInt64())));
-            }
-            _groups.Text = string.Join(Environment.NewLine, lines);
-            var tokenSet = root.TryGetProperty("botTokenSet", out var tokenState) && tokenState.GetBoolean();
-            _status.Text = tokenSet ? "Settings loaded. A token is already saved; leave its field empty to keep it." : "Settings loaded. No bot token is saved.";
+            var configuration = _settingsStore.Current;
+            _superAdmins.Text = string.Join(",", configuration.SuperAdminIds);
+            _groups.Text = string.Join(Environment.NewLine, configuration.GroupManagerIds
+                .Select(group => group.Key + "=" + string.Join(",", group.Value)));
+            _status.Text = string.IsNullOrWhiteSpace(configuration.BotToken)
+                ? "Settings loaded from the client App Data folder. No bot token is saved."
+                : "Settings loaded from the client App Data folder. Leave the token empty to keep it.";
         }
-        catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or UriFormatException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            _status.Text = "Could not load server settings: " + exception.Message;
+            _status.Text = "Could not load local Telegram settings: " + exception.Message;
         }
     }
 
@@ -93,44 +84,22 @@ public sealed class TelegramControlSettingsWindow : Window
     {
         try
         {
-            var body = new Dictionary<string, object?>
-            {
-                ["superAdminIds"] = ParseIds(_superAdmins.Text),
-                ["groupManagerIds"] = ParseGroups(_groups.Text),
-                ["disableBot"] = _disableBot.IsChecked == true
-            };
-            if (!string.IsNullOrWhiteSpace(_botToken.Text))
-                body["botToken"] = _botToken.Text.Trim();
-            using var client = CreateClient();
-            using var response = await client.PostAsJsonAsync(BuildUri("/api/v1/telegram/config"), body);
-            var result = await response.Content.ReadAsStringAsync();
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException(ReadError(result));
+            var configuration = _settingsStore.Current;
+            configuration.SuperAdminIds = ParseIds(_superAdmins.Text);
+            configuration.GroupManagerIds = ParseGroups(_groups.Text);
+            if (_disableBot.IsChecked == true)
+                configuration.BotToken = string.Empty;
+            else if (!string.IsNullOrWhiteSpace(_botToken.Text))
+                configuration.BotToken = _botToken.Text.Trim();
+            _settingsStore.Save(configuration);
+            await _restartBot();
             _botToken.Clear();
-            _disableBot.IsChecked = false;
-            _status.Text = "Telegram settings saved. Bot polling will use the new access configuration.";
+            _status.Text = $"Settings saved to {TelegramControlSettingsStore.ClientAppDataPath}. Telegram bot restarted in the client.";
         }
-        catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or UriFormatException or ArgumentException or InvalidOperationException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
         {
-            _status.Text = "Could not save server settings: " + exception.Message;
+            _status.Text = "Could not save local Telegram settings: " + exception.Message;
         }
-    }
-
-    private HttpClient CreateClient()
-    {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        if (!string.IsNullOrWhiteSpace(_apiKey.Text))
-            client.DefaultRequestHeaders.TryAddWithoutValidation("X-API-Key", _apiKey.Text.Trim());
-        return client;
-    }
-
-    private Uri BuildUri(string path)
-    {
-        var baseUrl = _serverUrl.Text.Trim().TrimEnd('/');
-        if (!Uri.TryCreate(baseUrl + path, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            throw new UriFormatException("Enter a valid HTTP or HTTPS server URL.");
-        return uri;
     }
 
     private static List<long> ParseIds(string text)
@@ -162,16 +131,4 @@ public sealed class TelegramControlSettingsWindow : Window
         return result;
     }
 
-    private static string ReadError(string json)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            return document.RootElement.GetProperty("error").GetProperty("message").GetString() ?? "The server rejected the request.";
-        }
-        catch (JsonException)
-        {
-            return "The server rejected the request.";
-        }
-    }
 }

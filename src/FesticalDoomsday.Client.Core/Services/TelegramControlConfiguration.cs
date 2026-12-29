@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace FesticalDoomsday.Server.Telegram;
+namespace FesticalDoomsday.Client.Services;
 
 public sealed class TelegramControlConfiguration
 {
@@ -44,6 +44,8 @@ public sealed class TelegramControlSettingsStore
     private readonly string _path;
     private TelegramControlConfiguration _configuration;
 
+    public static string ClientAppDataPath => Path.Combine(AppContext.BaseDirectory, "App Data", "telegram-control.json");
+
     public TelegramControlSettingsStore(string? path = null)
     {
         _path = path ?? Path.Combine(AppContext.BaseDirectory, "telegram-control.json");
@@ -72,7 +74,7 @@ public sealed class TelegramControlSettingsStore
             var temp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
             try
             {
-                File.WriteAllText(temp, JsonSerializer.Serialize(copy, JsonOptions));
+                WriteSettingsFile(temp, JsonSerializer.Serialize(copy, JsonOptions));
                 File.Move(temp, _path, overwrite: true);
                 _configuration = copy;
             }
@@ -82,6 +84,24 @@ public sealed class TelegramControlSettingsStore
                     File.Delete(temp);
             }
         }
+    }
+
+    private static void WriteSettingsFile(string path, string contents)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None
+        };
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        using var stream = new FileStream(path, options);
+        using var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        writer.Write(contents);
+        writer.Flush();
+        stream.Flush(flushToDisk: true);
     }
 
     private TelegramControlConfiguration Load()

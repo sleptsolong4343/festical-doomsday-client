@@ -56,6 +56,9 @@ internal sealed class BackendCommand
     /// <summary>Generation token of an internal fleet alliance-technology donation command (0 = not a donation command).</summary>
     public int AllianceTechGeneration { get; init; }
 
+    public int FarmWatchdogGeneration { get; init; }
+    public int FarmWatchdogAttempt { get; init; }
+
     public static BackendCommand? Parse(string line)
     {
         JsonDocument document;
@@ -1673,6 +1676,35 @@ public sealed class BackendService : IDisposable
         private readonly HashSet<(uint BuildingType, int X, int Y)> _growUpRejectedCoords = new();
         private CityBuildingCatalog? _growUpBuildingCatalog;
         private ScienceCatalog? _growUpScienceCatalog;
+
+        // ---- shelter fog and city tasks (guarded by _shelterLock) ----------
+        private enum ShelterStepKind
+        {
+            FogRecord, TaskCost, TaskClaim, ZoneClear, ChessFunction, RuinClear, KsStageInfo, KsFight
+        }
+        private sealed record PendingShelterStep(
+            ShelterStepKind Kind, uint Id, double SentAt, uint CellId = 0,
+            IReadOnlyDictionary<uint, uint>? Formation = null, bool LastAttempt = true);
+        private readonly object _shelterLock = new();
+        private readonly HashSet<uint> _recordedGuideIds = new();
+        private bool _recordedGuidesKnown;
+        private uint _chessCellId;
+        private readonly HashSet<uint> _chessCompleted = new();
+        private readonly HashSet<uint> _chessZones = new();
+        private bool _chessZonesKnown;
+        private ChessboardCatalog? _chessboardCatalog;
+        private bool _chessboardCatalogFailed;
+        private bool _ksStageInfoKnown;
+        private readonly HashSet<uint> _ksClearedStages = new();
+        private readonly Dictionary<uint, uint> _ksSavedFormation = new();
+        private readonly Dictionary<uint, int> _ksFightAttempts = new();
+        private readonly Dictionary<uint, uint> _cityTaskStatuses = new();
+        private readonly HashSet<(ShelterStepKind Kind, uint Id)> _shelterRefused = new();
+        private PendingShelterStep? _shelterPending;
+        private ShelterAreaCatalog? _shelterAreaCatalog;
+        private bool _shelterAreaCatalogFailed;
+        private double _shelterLastIdleReport;
+
         private sealed record GrowUpResourceOperation(
             string RequestId,
             string ActionKey,
@@ -1774,8 +1806,7 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, double> _autoTrainNextActionAt = new();
         private readonly Dictionary<uint, int> _autoTrainCandidateIndexes = new();
         private readonly Dictionary<uint, HashSet<uint>> _autoTrainRejectedArmyIds = new();
-        private readonly Dictionary<uint, uint> _autoTrainLastAcceptedArmyIds = new();
-        private readonly Dictionary<uint, uint> _autoTrainBatchLimits = new();
+        private readonly Dictionary<uint, AutoTrainChoice> _autoTrainChoices = new();
         private readonly HashSet<uint> _autoTrainAcceptedWork = new();
         private bool _autoTrainMissingBarracksLogged;
         private double _autoTrainNextCityRefreshAt;
@@ -1784,6 +1815,7 @@ public sealed class BackendService : IDisposable
         private AutoTrainPending? _autoTrainPending;
         private Thread? _autoTrainWorker;
         private volatile bool _autoTrainWorkerStop;
+        private sealed record AutoTrainChoice(uint ArmyId, uint BatchCount);
         private sealed record AutoTrainPending(uint BarrackId, bool Collect, uint ArmyId, uint BatchCount, double SentAt);
 
         // ---- Auto Farm ------------------------------------------------------
@@ -1896,8 +1928,8 @@ public sealed class BackendService : IDisposable
         /// </summary>
         private readonly Dictionary<int, DateTime> _farmOutcomeUnknownSinceUtc = new();
         private readonly HashSet<int> _farmRecalledSlots = new();
-        /// <summary>Whether automatic marches should omit the optional second hero after the server rejected a two-hero formation. Guarded by _farmLock.</summary>
-        private bool _farmSingleHeroFallback;
+        /// <summary>Slots that omit the optional second hero after the server rejects a two-hero formation. Guarded by _farmLock.</summary>
+        private readonly HashSet<int> _farmSingleHeroFallbackSlots = new();
         /// <summary>Slots whose configured vehicle the server rejected (16605/16620): march without it this session. Guarded by _farmLock.</summary>
         private readonly HashSet<int> _farmVehicleDisabledSlots = new();
         /// <summary>Heroes recently rejected as already marching; briefly exclude them so automatic composition can choose another. Guarded by _farmLock.</summary>
@@ -1905,6 +1937,28 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, DateTime> _farmRejectedTroopsUntilUtc = new();
         private readonly Dictionary<int, AutoFarmSlotPayload> _farmMarchCompositions = new();
         private readonly Dictionary<ulong, (int Slot, DateTime SentAtUtc)> _farmMarchEntities = new();
+        private readonly FarmWatchdogPolicy _farmWatchdog = new();
+        private int _farmWatchdogReconnectGeneration;
+        private FarmWatchdogAutomationSnapshot? _farmWatchdogRestoreSnapshot;
+
+        private sealed record FarmWatchdogAutomationSnapshot(
+            AutoFarmPlanPayload? FarmPlan,
+            bool CityGrowthEnabled,
+            bool GrowUpEnabled,
+            bool GrowUpCityEnabled,
+            bool GrowUpResearchEnabled,
+            bool GrowUpHeroesEnabled,
+            bool GrowUpUseBagResources,
+            bool AutoTrainEnabled,
+            uint AutoTrainCount,
+            bool RefineryEnabled,
+            bool RefineryAutoPlant,
+            bool RefineryAutoHarvest,
+            bool RefineryAutoLevel,
+            bool AutoSpin,
+            bool BountyAuto,
+            bool AllianceHelpEnabled,
+            string AllianceHelpMode);
 
         /// <summary>
         /// Per-slot "previous march still out" gate: from an accepted dispatch
@@ -2231,7 +2285,8 @@ public sealed class BackendService : IDisposable
                     CancelFarmAutoCycle();
                     try
                     {
-                        Connect(command.CapturePath ?? string.Empty, command.CustomServerHost);
+                        if (Connect(command.CapturePath ?? string.Empty, command.CustomServerHost))
+                            RestoreFarmWatchdogAutomations();
                     }
                     catch (Exception)
                     {
@@ -2245,6 +2300,10 @@ public sealed class BackendService : IDisposable
                     // A manual disconnect cancels any pending auto-reconnect:
                     // the account must stay offline until the user connects it.
                     CancelFarmAutoCycle();
+                    Interlocked.Increment(ref _farmWatchdogReconnectGeneration);
+                    _farmWatchdogRestoreSnapshot = null;
+                    lock (_farmLock)
+                        _farmWatchdog.Evaluate(DateTime.UtcNow, eligible: false, activeMarches: 0);
                     Disconnect();
                     // ...unless Auto Connect is on: then no disconnect,
                     // not even this one, leaves the account offline.
@@ -2258,6 +2317,12 @@ public sealed class BackendService : IDisposable
                     break;
                 case "farm_auto_reconnect":
                     HandleFarmAutoReconnect(command.AutoCycleGeneration);
+                    break;
+                case "farm_watchdog_refresh":
+                    HandleFarmWatchdogRefresh();
+                    break;
+                case "farm_watchdog_reconnect":
+                    HandleFarmWatchdogReconnect(command.FarmWatchdogGeneration, command.FarmWatchdogAttempt);
                     break;
                 case "gift_collect":
                     HandleGiftCollect(command.GiftCollectGeneration);
@@ -3451,7 +3516,6 @@ public sealed class BackendService : IDisposable
             {
                 game.Send(Protocol.BuildTaskInfoRequest());
                 game.Send(Protocol.BuildMistRequest());
-                game.Send(Protocol.BuildMistAutoOpenRequest());
             }
             catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
             {
@@ -3501,37 +3565,601 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
-            var game = _game;
-            if (game is null)
-                return;
+            RequestCityInfo(force: true);
+        }
+
+        private ShelterAreaCatalog? GrowUpShelterAreas()
+        {
+            string error;
+            lock (_shelterLock)
+            {
+                if (_shelterAreaCatalog is not null || _shelterAreaCatalogFailed)
+                    return _shelterAreaCatalog;
+                try
+                {
+                    return _shelterAreaCatalog = ShelterAreaCatalog.LoadDefault();
+                }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException)
+                {
+                    _shelterAreaCatalogFailed = true;
+                    error = exception.Message;
+                }
+            }
+
+            Log($"Could not load the shelter area data; fog areas are not opened or checked: {error}", "warn");
+            return null;
+        }
+
+        private ChessboardCatalog? GrowUpChessboard()
+        {
+            string error;
+            lock (_shelterLock)
+            {
+                if (_chessboardCatalog is not null || _chessboardCatalogFailed)
+                    return _chessboardCatalog;
+                try
+                {
+                    return _chessboardCatalog = ChessboardCatalog.LoadDefault();
+                }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException)
+                {
+                    _chessboardCatalogFailed = true;
+                    error = exception.Message;
+                }
+            }
+
+            Log($"Could not load the chessboard data; fog zones are not cleared: {error}", "warn");
+            return null;
+        }
+
+        /// <summary>
+        /// Send the next shelter-opening request, one at a time: claim a finished
+        /// city task, pay a resource-priced one, clear a chessboard fog zone, walk
+        /// the chessboard (winning its KS battles), clear ruins, or record the guide
+        /// step of the next fog area. Returns true while GrowUP should wait for the server.
+        /// </summary>
+        private bool TryAdvanceShelterAreas(
+            GameClient game, CityInfoSnapshot snapshot, CityResourceBalances balances)
+        {
+            var areas = GrowUpShelterAreas();
+            var chess = GrowUpChessboard();
+            if (areas is null && chess is null)
+                return false;
+
+            HeroRecord[] heroes;
+            lock (_bountyLock)
+                heroes = _heroes.ToArray();
+
+            PendingShelterStep? timedOut = null;
+            PendingShelterStep? next = null;
+            var waiting = false;
+            lock (_shelterLock)
+            {
+                if (_shelterPending is { } pending)
+                {
+                    if (Monotonic.Now - pending.SentAt < 15)
+                    {
+                        waiting = true;
+                    }
+                    else
+                    {
+                        _shelterRefused.Add((pending.Kind, pending.Id));
+                        _shelterPending = null;
+                        timedOut = pending;
+                    }
+                }
+
+                if (!waiting && NextShelterStep(areas, chess, snapshot.NoobId, balances, heroes) is { } step)
+                    _shelterPending = next = step;
+            }
+
+            if (timedOut is not null)
+                Log($"No {(timedOut.Kind == ShelterStepKind.RuinClear ? "task status update" : "reply")} " +
+                    $"arrived for {Describe(timedOut)}; it will not be retried in this session.", "warn");
+            if (waiting)
+            {
+                ScheduleGrowUp(5);
+                return true;
+            }
+
+            if (next is null)
+            {
+                ReportShelterIdle(areas, chess, snapshot, balances, heroes.Length > 0);
+                return false;
+            }
+
             try
             {
-                game.Send(Protocol.BuildMistAutoOpenRequest());
-                RequestCityInfo(force: true);
+                game.Send(next.Kind switch
+                {
+                    ShelterStepKind.FogRecord => Protocol.BuildNoviceRecord(next.Id),
+                    ShelterStepKind.TaskCost => Protocol.BuildTaskCityCostRequest(next.Id),
+                    ShelterStepKind.ZoneClear => Protocol.BuildChessBoardClearZoneRequest(next.Id),
+                    ShelterStepKind.ChessFunction => Protocol.BuildChessBoardFinishFuncRequest(next.CellId, next.Id),
+                    ShelterStepKind.RuinClear => Protocol.BuildTaskClientActionCompleteRequest(next.Id),
+                    ShelterStepKind.KsStageInfo => Protocol.BuildNewbieKsBattleStageInfoRequest(),
+                    ShelterStepKind.KsFight => Protocol.BuildNewbieKsBattleFightStageRequest(next.Id, next.Formation!),
+                    _ => Protocol.BuildTaskCityTaskAwardRequest(next.Id)
+                });
             }
             catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
             {
-                Log($"Could not continue shelter opening after claiming a task reward: {exception.Message}", "warn");
+                lock (_shelterLock)
+                    _shelterPending = null;
+                Log($"Could not send {Describe(next)}: {exception.Message}", "warn");
+                ScheduleGrowUp(10);
+                return true;
             }
+
+            Log($"GrowUP opening the shelter: sent {Describe(next)} as {ShelterRequestName(next.Kind)}.");
+            ScheduleGrowUp(5);
+            return true;
         }
 
-        private void HandleMistAutoOpenReply(byte[] body)
+        private static string ShelterRequestName(ShelterStepKind kind) => kind switch
         {
-            int errorCode;
+            ShelterStepKind.FogRecord => "MsgCL2GSNoviceRecordRequest 0x2C96",
+            ShelterStepKind.TaskCost => "MsgCL2GSTaskCityCostRequest 0x30C3",
+            ShelterStepKind.ZoneClear => "MsgCL2GSNewbieChessBoardClearZoneRequest 0x33A1",
+            ShelterStepKind.ChessFunction => "MsgCL2GSNewbieChessBoardFinishFuncRequest 0x339E",
+            ShelterStepKind.RuinClear => "MsgCL2GSTaskClientActionCompleteRequest 0x2C54",
+            ShelterStepKind.KsStageInfo => "MsgCL2GSNewbieKsBattleStageInfoRequest 0x3ADD",
+            ShelterStepKind.KsFight => "MsgCL2GSNewbieKsBattleFightStageRequest 0x3ADF",
+            _ => "TaskCityTaskAwardRequest 0x2C5A"
+        };
+
+        private static string ShelterReplyName(ShelterStepKind kind) => kind switch
+        {
+            ShelterStepKind.FogRecord => "NoviceRecordReply 0x2C97",
+            ShelterStepKind.TaskCost => "TaskCityCostReply 0x30C4",
+            ShelterStepKind.ZoneClear => "NewbieChessBoardClearZoneReply 0x33A2",
+            ShelterStepKind.ChessFunction => "NewbieChessBoardFinishFuncReply 0x339F",
+            ShelterStepKind.KsStageInfo => "NewbieKsBattleStageInfoReply 0x3ADE",
+            ShelterStepKind.KsFight => "NewbieKsBattleFightStageReply 0x3AE0",
+            _ => "TaskCityTaskAwardReply 0x2C5B"
+        };
+
+        /// <summary>
+        /// Explains, at most once a minute, why no shelter step was sent, so the
+        /// account log shows what the automation saw instead of staying silent.
+        /// </summary>
+        private void ReportShelterIdle(
+            ShelterAreaCatalog? areas, ChessboardCatalog? chess,
+            CityInfoSnapshot snapshot, CityResourceBalances balances, bool hasHeroes)
+        {
+            var now = Monotonic.Now;
+            if (now - _shelterLastIdleReport < 60)
+                return;
+            _shelterLastIdleReport = now;
+
+            var castleLevel = snapshot.Buildings
+                .Where(building => building.Type == CityGrowthPlanner.CastleBuildingType)
+                .Select(building => building.Level)
+                .DefaultIfEmpty(0u)
+                .Max();
+            var noobId = snapshot.NoobId;
+            string guideState;
+            int claimable, payable;
+            string nextFog;
+            string? chessState = null;
+            lock (_shelterLock)
+            {
+                guideState = _recordedGuidesKnown
+                    ? $"{_recordedGuideIds.Count} received from the login notice"
+                    : "login notice NOT received (fog steps stay blocked)";
+                claimable = _cityTaskStatuses.Count(pair =>
+                    pair.Value == Protocol.TaskStatusAward && !_shelterRefused.Contains((ShelterStepKind.TaskClaim, pair.Key)));
+                payable = _cityTaskStatuses.Count(pair =>
+                    pair.Value == Protocol.TaskStatusExecute && !_shelterRefused.Contains((ShelterStepKind.TaskCost, pair.Key)));
+                var fog = areas is not null && _recordedGuidesKnown
+                    ? areas.NextFogToOpen(noobId, new HashSet<uint>(_recordedGuideIds),
+                        guideStep => _shelterRefused.Contains((ShelterStepKind.FogRecord, guideStep)))
+                    : null;
+                nextFog = fog is null ? "none" : $"fog {fog.Id} (guide step {fog.GuideStep})";
+                if (chess is not null && chess.HasBoard(noobId))
+                    chessState = DescribeChessboard(chess, noobId, hasHeroes);
+            }
+
+            var noobState = areas?.KnowsNoobId(noobId) == true ? "known" : "NOT in the fog catalog";
+            Log($"Shelter check: NoobId {noobId} ({noobState}), castle level {castleLevel}, " +
+                $"recorded fog steps: {guideState}, city tasks ready to claim: {claimable}, " +
+                $"ready to pay: {payable}, next fog to open: {nextFog}. Nothing to send now.");
+            if (chessState is not null)
+                Log(chessState);
+        }
+
+        /// <summary>Callers hold <see cref="_shelterLock"/>.</summary>
+        private string DescribeChessboard(ChessboardCatalog chess, uint noobId, bool hasHeroes)
+        {
+            var zones = _chessZonesKnown
+                ? $"cleared zones [{string.Join(", ", _chessZones.Order())}]"
+                : "ZoneInfoNotice NOT received";
+            var ruins = _cityTaskStatuses.Count(pair =>
+                pair.Value == Protocol.TaskStatusExecute && chess.IsCleanTask(pair.Key));
+            if (_chessCellId == 0)
+                return $"Chessboard fog: CurCellNotice NOT received, so no cell or zone is touched; {zones}, " +
+                       $"ruin tasks in progress: {ruins}.";
+
+            var step = chess.CurrentStep(noobId, _chessCellId, _chessCompleted);
+            var ksStage = step is null ? 0 : chess.KsStageOf(step.FunctionId);
+            var cell = step is null
+                ? $"cell {_chessCellId}: no unfinished function known"
+                : $"cell {step.CellId} waits on function {step.FunctionId} " +
+                  $"({ChessboardCatalog.FunctionTypeName(step.Type)}" +
+                  (ksStage == 0 ? ")" : $", stage {ksStage})") +
+                  (_shelterRefused.Contains((ShelterStepKind.ChessFunction, step.FunctionId)) ||
+                   _shelterRefused.Contains((ShelterStepKind.KsFight, ksStage))
+                      ? ", refused by the server"
+                      : ChessboardCatalog.CanFinishDirectly(step.Type) ? string.Empty
+                      : ksStage == 0 ? ", complete it in the game"
+                      : hasHeroes ? string.Empty : ", waiting for the hero roster");
+            var zone = chess.NextZone(noobId, _chessCellId, _chessCompleted, _chessZones);
+            var zoneState = zone is null
+                ? "every zone is cleared"
+                : $"next zone {zone.ZoneId} " +
+                  (_shelterRefused.Contains((ShelterStepKind.ZoneClear, zone.ZoneId))
+                      ? "was refused by the server"
+                      : $"waits for function {zone.ConditionFunctionId}");
+            return $"Chessboard fog: {cell}; {zones}; {zoneState}; ruin tasks in progress: {ruins}.";
+        }
+
+        private PendingShelterStep? NextShelterStep(
+            ShelterAreaCatalog? areas, ChessboardCatalog? chess, uint noobId, CityResourceBalances balances,
+            IReadOnlyList<HeroRecord> heroes)
+        {
+            uint FirstTask(ShelterStepKind kind, uint status, Func<uint, bool> eligible) => _cityTaskStatuses
+                .Where(pair => pair.Value == status && !_shelterRefused.Contains((kind, pair.Key)) && eligible(pair.Key))
+                .Select(pair => pair.Key)
+                .Order()
+                .FirstOrDefault();
+
+            var claim = FirstTask(ShelterStepKind.TaskClaim, Protocol.TaskStatusAward, _ => true);
+            if (claim != 0)
+                return new PendingShelterStep(ShelterStepKind.TaskClaim, claim, Monotonic.Now);
+
+            var pay = FirstTask(ShelterStepKind.TaskCost, Protocol.TaskStatusExecute, taskId =>
+                areas?.CostOf(taskId) is { } cost && cost
+                    .GroupBy(requirement => (requirement.Type, requirement.Id))
+                    .All(group => group.Aggregate(0UL, (sum, requirement) => sum + requirement.Amount)
+                                  <= balances.Get(group.Key.Type, group.Key.Id)));
+            if (pay != 0)
+                return new PendingShelterStep(ShelterStepKind.TaskCost, pay, Monotonic.Now);
+
+            if (chess is not null && chess.HasBoard(noobId))
+            {
+                if (_chessCellId != 0)
+                {
+                    if (chess.NextZone(noobId, _chessCellId, _chessCompleted, _chessZones) is { ConditionMet: true } zone &&
+                        !_shelterRefused.Contains((ShelterStepKind.ZoneClear, zone.ZoneId)))
+                    {
+                        return new PendingShelterStep(ShelterStepKind.ZoneClear, zone.ZoneId, Monotonic.Now);
+                    }
+
+                    if (chess.CurrentStep(noobId, _chessCellId, _chessCompleted) is { } cell &&
+                        !_shelterRefused.Contains((ShelterStepKind.ChessFunction, cell.FunctionId)))
+                    {
+                        var ksStage = chess.KsStageOf(cell.FunctionId);
+                        if (ChessboardCatalog.CanFinishDirectly(cell.Type) || _ksClearedStages.Contains(ksStage))
+                        {
+                            return new PendingShelterStep(
+                                ShelterStepKind.ChessFunction, cell.FunctionId, Monotonic.Now, cell.CellId);
+                        }
+
+                        if (ksStage != 0 && NextKsBattleStep(ksStage, heroes) is { } battle)
+                            return battle;
+                    }
+                }
+
+                var ruin = FirstTask(ShelterStepKind.RuinClear, Protocol.TaskStatusExecute, chess.IsCleanTask);
+                if (ruin != 0)
+                    return new PendingShelterStep(ShelterStepKind.RuinClear, ruin, Monotonic.Now);
+            }
+
+            // Without the login notice every recorded step is unknown, so nothing is guessed.
+            if (areas is not null && _recordedGuidesKnown && areas.NextFogToOpen(noobId, _recordedGuideIds,
+                    guideStep => _shelterRefused.Contains((ShelterStepKind.FogRecord, guideStep))) is { } fog)
+            {
+                return new PendingShelterStep(ShelterStepKind.FogRecord, fog.GuideStep, Monotonic.Now);
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Ask for the KS battle progress first (a stage already won needs no new
+        /// battle), then report a victory with owned heroes. Callers hold <see cref="_shelterLock"/>.
+        /// </summary>
+        private PendingShelterStep? NextKsBattleStep(uint stageId, IReadOnlyList<HeroRecord> heroes)
+        {
+            if (_shelterRefused.Contains((ShelterStepKind.KsFight, stageId)))
+                return null;
+            if (!_ksStageInfoKnown && !_shelterRefused.Contains((ShelterStepKind.KsStageInfo, stageId)))
+                return new PendingShelterStep(ShelterStepKind.KsStageInfo, stageId, Monotonic.Now);
+
+            var formations = ChessboardCatalog.KsFormations(heroes, _ksSavedFormation);
+            var attempt = _ksFightAttempts.GetValueOrDefault(stageId);
+            return attempt < formations.Count
+                ? new PendingShelterStep(ShelterStepKind.KsFight, stageId, Monotonic.Now,
+                    Formation: formations[attempt], LastAttempt: attempt == formations.Count - 1)
+                : null;
+        }
+
+        private static string DescribeFormation(IReadOnlyDictionary<uint, uint> formation) =>
+            string.Join(", ", formation.OrderBy(pair => pair.Key).Select(pair => $"{pair.Key}:{pair.Value}"));
+
+        private static string Describe(PendingShelterStep step) => step.Kind switch
+        {
+            ShelterStepKind.KsStageInfo => $"the KS battle progress query for stage {step.Id}",
+            ShelterStepKind.KsFight => $"the victory in KS battle stage {step.Id} " +
+                                       $"with heroes [{DescribeFormation(step.Formation!)}]",
+            ShelterStepKind.FogRecord => $"the fog guide step {step.Id}",
+            ShelterStepKind.TaskCost => $"the resource payment of city task {step.Id}",
+            ShelterStepKind.ZoneClear => $"the clearing of fog zone {step.Id}",
+            ShelterStepKind.ChessFunction => $"chessboard function {step.Id}" +
+                                             (step.CellId == 0 ? string.Empty : $" on cell {step.CellId}"),
+            ShelterStepKind.RuinClear => $"the ruin clearing of city task {step.Id}",
+            _ => $"the reward claim of city task {step.Id}"
+        };
+
+        private void HandleShelterStepReply(ShelterStepKind kind, byte[] body)
+        {
+            ShelterStepReply reply;
             try
             {
-                errorCode = Protocol.ParseErrorCode(body, "MsgGS2CLMistAutoOpenReply");
+                reply = kind switch
+                {
+                    ShelterStepKind.FogRecord => Protocol.ParseNoviceRecordReply(body),
+                    ShelterStepKind.TaskCost => Protocol.ParseTaskCityCostReply(body),
+                    ShelterStepKind.ZoneClear => Protocol.ParseChessBoardClearZoneReply(body),
+                    ShelterStepKind.ChessFunction => Protocol.ParseChessBoardFinishFuncReply(body),
+                    ShelterStepKind.KsFight => Protocol.ParseNewbieKsBattleFightStageReply(body),
+                    _ => Protocol.ParseTaskCityTaskAwardReply(body)
+                };
             }
             catch (ProtocolError exception)
             {
-                Log($"Could not decode the shelter auto-open reply: {exception.Message}", "warn");
+                Log($"Could not decode a shelter opening reply: {exception.Message}", "warn");
                 return;
             }
 
-            if (errorCode != 0)
-                Log($"The server rejected shelter auto-open (error {errorCode}).", "warn");
+            PendingShelterStep? matched = null;
+            lock (_shelterLock)
+            {
+                if (_shelterPending is { } pending && pending.Kind == kind &&
+                    (pending.Id == reply.Id || (reply.Id == 0 && reply.ErrorCode != 0)))
+                {
+                    matched = pending;
+                    _shelterPending = null;
+                    if (reply.ErrorCode != 0)
+                    {
+                        if (kind == ShelterStepKind.KsFight && !pending.LastAttempt)
+                            _ksFightAttempts[pending.Id] = _ksFightAttempts.GetValueOrDefault(pending.Id) + 1;
+                        else
+                            _shelterRefused.Add((kind, pending.Id));
+                    }
+                }
+
+                if (reply.ErrorCode == 0 && reply.Id != 0)
+                {
+                    if (kind == ShelterStepKind.FogRecord)
+                        _recordedGuideIds.Add(reply.Id);
+                    else if (kind == ShelterStepKind.TaskCost)
+                        _cityTaskStatuses[reply.Id] = Protocol.TaskStatusAward;
+                    else if (kind == ShelterStepKind.ZoneClear)
+                        _chessZones.Add(reply.Id);
+                    else if (kind == ShelterStepKind.ChessFunction)
+                        _chessCompleted.Add(reply.Id);
+                    else if (kind == ShelterStepKind.KsFight)
+                        _ksClearedStages.Add(reply.Id);
+                    else
+                        _cityTaskStatuses.Remove(reply.Id);
+                }
+            }
+
+            if (matched is null)
+            {
+                Log($"{ShelterReplyName(kind)} for id {reply.Id} (error {reply.ErrorCode}) matches no pending request; " +
+                    (reply.ErrorCode == 0 && reply.Id != 0 ? "recorded as done." : "ignored."), "warn");
+                return;
+            }
+
+            if (reply.ErrorCode != 0)
+            {
+                Log($"The server rejected {Describe(matched)}: {ShelterReplyName(kind)}, error {reply.ErrorCode}." +
+                    (kind == ShelterStepKind.KsFight && !matched.LastAttempt
+                        ? " Another formation will be tried."
+                        : string.Empty), "warn");
+            }
             else
+            {
+                Log($"The server accepted {Describe(matched)}: {ShelterReplyName(kind)}, error 0.");
                 RequestCityInfo(force: true);
+            }
+
+            ScheduleGrowUp(0.5);
+        }
+
+        private void HandleKsBattleStageInfoReply(byte[] body)
+        {
+            KsBattleStageInfo info;
+            try
+            {
+                info = Protocol.ParseNewbieKsBattleStageInfoReply(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the KS battle progress: {exception.Message}", "warn");
+                return;
+            }
+
+            var requested = false;
+            lock (_shelterLock)
+            {
+                if (_shelterPending is { Kind: ShelterStepKind.KsStageInfo } pending)
+                {
+                    requested = true;
+                    _shelterPending = null;
+                    if (info.ErrorCode != 0)
+                        _shelterRefused.Add((pending.Kind, pending.Id));
+                }
+
+                if (info.ErrorCode == 0)
+                {
+                    _ksStageInfoKnown = true;
+                    _ksClearedStages.UnionWith(info.ClearedStages.Where(stage => stage != 0));
+                    _ksSavedFormation.Clear();
+                    foreach (var (position, heroId) in info.LastFormation)
+                        _ksSavedFormation[position] = heroId;
+                }
+            }
+
+            var name = ShelterReplyName(ShelterStepKind.KsStageInfo);
+            if (info.ErrorCode != 0)
+                Log($"The server rejected the KS battle progress query: {name}, error {info.ErrorCode}.", "warn");
+            else
+                Log($"KS battle progress ({name}): {info.ClearedStages.Count} cleared stage(s), " +
+                    $"saved formation [{DescribeFormation(info.LastFormation)}].");
+
+            if (requested)
+                ScheduleGrowUp(0.5);
+        }
+
+        private void HandleNoviceRecordNotice(byte[] body)
+        {
+            try
+            {
+                var guideIds = Protocol.ParsePlayerAllNoviceRecordNotice(body);
+                lock (_shelterLock)
+                {
+                    _recordedGuideIds.Clear();
+                    _recordedGuideIds.UnionWith(guideIds);
+                    _recordedGuidesKnown = true;
+                }
+
+                var sample = string.Join(", ", guideIds.Take(8));
+                Log($"Login notice PlayerAllNoviceRecord (0x2C98): {guideIds.Count} recorded fog guide step(s)" +
+                    (guideIds.Count > 0 ? $", first: {sample}." : "."));
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the recorded guide steps: {exception.Message}", "warn");
+            }
+        }
+
+        private void HandleCityTaskInfo(byte[] body)
+        {
+            try
+            {
+                var tasks = Protocol.ParseTaskInfoCityTasks(body);
+                lock (_shelterLock)
+                {
+                    _cityTaskStatuses.Clear();
+                    foreach (var task in tasks)
+                        _cityTaskStatuses[task.TaskId] = task.Status;
+                }
+
+                var claimable = tasks.Count(task => task.Status == Protocol.TaskStatusAward);
+                var payable = tasks.Count(task => task.Status == Protocol.TaskStatusExecute);
+                Log($"City tasks TaskInfoReply (0x27FB): {tasks.Count} task(s), ready to claim {claimable}, " +
+                    $"ready to pay {payable}.");
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the city tasks: {exception.Message}", "warn");
+            }
+        }
+
+        private void HandleCityTaskUpdate(byte[] body)
+        {
+            try
+            {
+                if (Protocol.ParseTaskCityTaskUpdateNotice(body) is not { } task)
+                    return;
+                var ruinDone = false;
+                lock (_shelterLock)
+                {
+                    _cityTaskStatuses[task.TaskId] = task.Status;
+                    if (_shelterPending is { Kind: ShelterStepKind.RuinClear } pending &&
+                        pending.Id == task.TaskId && task.Status != Protocol.TaskStatusExecute)
+                    {
+                        _shelterPending = null;
+                        ruinDone = true;
+                    }
+                }
+
+                Log($"City task update (0x2C59): task {task.TaskId} now status {task.Status}.");
+                if (ruinDone)
+                {
+                    Log($"The server accepted the ruin clearing of city task {task.TaskId}.");
+                    ScheduleGrowUp(0.5);
+                }
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode a city task update: {exception.Message}", "warn");
+            }
+        }
+
+        private void HandleChessBoardCurCellNotice(byte[] body)
+        {
+            try
+            {
+                var cell = Protocol.ParseChessBoardCurCellNotice(body);
+                lock (_shelterLock)
+                {
+                    _chessCellId = cell.CellId;
+                    _chessCompleted.Clear();
+                    _chessCompleted.UnionWith(cell.CompletedFunctionIds);
+                }
+
+                Log($"Chessboard CurCellNotice (0x339D): current cell {cell.CellId}, " +
+                    $"completed functions [{string.Join(", ", cell.CompletedFunctionIds)}].");
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the chessboard cell: {exception.Message}", "warn");
+            }
+        }
+
+        private void HandleChessBoardZoneInfoNotice(byte[] body)
+        {
+            try
+            {
+                var zones = Protocol.ParseChessBoardZoneInfoNotice(body);
+                lock (_shelterLock)
+                {
+                    _chessZones.Clear();
+                    _chessZones.UnionWith(zones);
+                    _chessZonesKnown = true;
+                }
+
+                Log($"Chessboard ZoneInfoNotice (0x33A0): {zones.Count} cleared fog zone(s) [{string.Join(", ", zones)}].");
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the cleared fog zones: {exception.Message}", "warn");
+            }
+        }
+
+        private void ResetShelterState()
+        {
+            lock (_shelterLock)
+            {
+                _recordedGuideIds.Clear();
+                _recordedGuidesKnown = false;
+                _chessCellId = 0;
+                _chessCompleted.Clear();
+                _chessZones.Clear();
+                _chessZonesKnown = false;
+                _ksStageInfoKnown = false;
+                _ksClearedStages.Clear();
+                _ksSavedFormation.Clear();
+                _ksFightAttempts.Clear();
+                _cityTaskStatuses.Clear();
+                _shelterRefused.Clear();
+                _shelterPending = null;
+                _shelterLastIdleReport = 0;
+            }
         }
 
         private static string ResourceName(uint subType)
@@ -3976,6 +4604,7 @@ public sealed class BackendService : IDisposable
                         CityKnown = snapshot.CityKnown,
                         QueueKnown = true,
                         SecondQueueOpen = previous.SecondQueueOpen,
+                        NoobId = snapshot.NoobId,
                         ErrorCode = snapshot.ErrorCode
                     };
                 }
@@ -4038,6 +4667,7 @@ public sealed class BackendService : IDisposable
                     CityKnown = previous?.CityKnown ?? false,
                     QueueKnown = queue.Known,
                     SecondQueueOpen = queue.SecondQueueOpen,
+                    NoobId = previous?.NoobId ?? 0,
                     ErrorCode = previous?.ErrorCode ?? 0
                 };
                 _growUpSnapshotVersion++;
@@ -4611,13 +5241,20 @@ public sealed class BackendService : IDisposable
                 rejected = _autoTrainRejectedArmyIds.TryGetValue(barrackId, out var rejectedIds)
                     ? new HashSet<uint>(rejectedIds)
                     : [];
-                preferredArmyId = _autoTrainLastAcceptedArmyIds.GetValueOrDefault(barrackId);
+                preferredArmyId = _autoTrainChoices.GetValueOrDefault(barrackId)?.ArmyId ?? 0;
             }
 
-            return FarmCatalog.Troops
+            var eligibleTroops = FarmCatalog.Troops
                 .Where(troop => troop.Type == troopType && troop.Series == 1 && !rejected.Contains(troop.Id))
+                .ToArray();
+            var candidates = eligibleTroops
                 .GroupBy(troop => troop.Rank)
                 .Select(group => group.OrderBy(troop => troop.Id).First())
+                .ToList();
+            var preferredTroop = eligibleTroops.FirstOrDefault(troop => troop.Id == preferredArmyId);
+            if (preferredTroop is not null && candidates.All(troop => troop.Id != preferredTroop.Id))
+                candidates.Add(preferredTroop);
+            return candidates
                 .OrderBy(troop => troop.Id == preferredArmyId ? 0 : 1)
                 .ThenByDescending(troop => troop.Rank)
                 .ThenBy(troop => troop.Id)
@@ -4670,8 +5307,8 @@ public sealed class BackendService : IDisposable
 
                 lock (_autoTrainLock)
                 {
-                    if (_autoTrainBatchLimits.TryGetValue(barrackId, out var knownLimit))
-                        batchCount = Math.Min(batchCount, knownLimit);
+                    if (_autoTrainChoices.TryGetValue(barrackId, out var choice) && choice.ArmyId == armyId)
+                        batchCount = Math.Min(batchCount, choice.BatchCount);
                 }
             }
 
@@ -4776,9 +5413,7 @@ public sealed class BackendService : IDisposable
                     else
                     {
                         _autoTrainAcceptedWork.Add(pending.BarrackId);
-                        _autoTrainLastAcceptedArmyIds[pending.BarrackId] = pending.ArmyId;
-                        _autoTrainBatchLimits[pending.BarrackId] = Math.Max(
-                            _autoTrainBatchLimits.GetValueOrDefault(pending.BarrackId), pending.BatchCount);
+                        _autoTrainChoices[pending.BarrackId] = new AutoTrainChoice(pending.ArmyId, pending.BatchCount);
                         if (_autoTrainRejectedArmyIds.TryGetValue(pending.BarrackId, out var rejectedArmyIds))
                             rejectedArmyIds.Remove(pending.ArmyId);
                         _autoTrainCandidateIndexes[pending.BarrackId] = 0;
@@ -4788,17 +5423,11 @@ public sealed class BackendService : IDisposable
                 else if (!collect && errorCode == 5819)
                 {
                     var reducedBatch = FarmCatalog.ReduceTrainBatchAfterCapacityRejection(pending.BatchCount);
+                    _autoTrainChoices[pending.BarrackId] = new AutoTrainChoice(
+                        pending.ArmyId, reducedBatch > 0 ? reducedBatch : pending.BatchCount);
                     _autoTrainCandidateIndexes[pending.BarrackId] = 0;
-                    if (reducedBatch > 0)
-                    {
-                        _autoTrainBatchLimits[pending.BarrackId] = reducedBatch;
-                        _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 2;
-                    }
-                    else
-                    {
-                        _autoTrainBatchLimits[pending.BarrackId] = pending.BatchCount;
-                        _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + AutoTrainCheckIntervalSeconds;
-                    }
+                    _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now +
+                        (reducedBatch > 0 ? 2 : AutoTrainCheckIntervalSeconds);
                 }
                 else if (!collect && errorCode == 5820)
                 {
@@ -4829,11 +5458,13 @@ public sealed class BackendService : IDisposable
                 {
                     _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 60;
                 }
-                else if (errorCode == 5804)
+                else if (errorCode is 5804 or 102)
                 {
                     if (!_autoTrainRejectedArmyIds.TryGetValue(pending.BarrackId, out var rejectedArmyIds))
                         _autoTrainRejectedArmyIds[pending.BarrackId] = rejectedArmyIds = [];
                     rejectedArmyIds.Add(pending.ArmyId);
+                    if (_autoTrainChoices.GetValueOrDefault(pending.BarrackId)?.ArmyId == pending.ArmyId)
+                        _autoTrainChoices.Remove(pending.BarrackId);
                     var candidates = AutoTrainCandidates(
                         pending.BarrackId, AutoTrainBarrackTroopType(pending.BarrackId));
                     _autoTrainCandidateIndexes[pending.BarrackId] = 0;
@@ -4845,6 +5476,8 @@ public sealed class BackendService : IDisposable
                     if (!_autoTrainRejectedArmyIds.TryGetValue(pending.BarrackId, out var rejectedArmyIds))
                         _autoTrainRejectedArmyIds[pending.BarrackId] = rejectedArmyIds = [];
                     rejectedArmyIds.Add(pending.ArmyId);
+                    if (_autoTrainChoices.GetValueOrDefault(pending.BarrackId)?.ArmyId == pending.ArmyId)
+                        _autoTrainChoices.Remove(pending.BarrackId);
                     var troopType = AutoTrainBarrackTroopType(pending.BarrackId);
                     if (pending.ArmyId > 116 && troopType != 0)
                     {
@@ -4894,6 +5527,8 @@ public sealed class BackendService : IDisposable
                 }
                 else if (!collect && errorCode == 5814)
                     Log($"Automatic training for barrack {pending.BarrackId} rejected a locked troop tier (error 5814); trying an available basic tier next.", "warn");
+                else if (!collect && errorCode == 102)
+                    Log($"Automatic training for barrack {pending.BarrackId} rejected troop {pending.ArmyId} (error 102); trying another troop.", "warn");
                 else if (!collect && errorCode == 5820)
                     Log($"Training queue for barrack {pending.BarrackId} is busy (error 5820); trying to collect troops before waiting for the queue timer.", "warn");
                 else if (collect && errorCode == 5820)
@@ -6233,6 +6868,7 @@ public sealed class BackendService : IDisposable
                     CityKnown = true,
                     QueueKnown = snapshot.QueueKnown,
                     SecondQueueOpen = snapshot.SecondQueueOpen,
+                    NoobId = snapshot.NoobId,
                     ErrorCode = 0
                 };
 
@@ -6290,6 +6926,9 @@ public sealed class BackendService : IDisposable
                 }
 
                 var balances = new CityResourceBalances(player.Food, player.Wood, player.Steel, player.Oil);
+                if (TryAdvanceShelterAreas(game, planningSnapshot, balances))
+                    return;
+
                 HashSet<uint> rejectedTypes;
                 uint[] placementChecks;
                 double? earliestTemporaryRetryAt;
@@ -6358,6 +6997,13 @@ public sealed class BackendService : IDisposable
                             "All available city building upgrades are complete.",
                             "done");
                     }
+                    else if (rejectedTypes.Count > 0)
+                    {
+                        PauseGrowUpTarget(
+                            () => _growUpCityEnabled = false,
+                            $"The server refused every other city upgrade (building type(s) {string.Join(", ", rejectedTypes.Order())}); GrowUP stopped until the city changes.",
+                            "server_blocked");
+                    }
                     else
                     {
                         PauseGrowUpTarget(
@@ -6387,6 +7033,7 @@ public sealed class BackendService : IDisposable
                     }
 
                     if (science is not null &&
+                        !rejectedTypes.Contains(science.LabBuildingId) &&
                         !planningSnapshot.Buildings.Any(building => building.Type == science.LabBuildingId))
                     {
                         TrySendGrowCreate(game,
@@ -6984,12 +7631,29 @@ public sealed class BackendService : IDisposable
             }
 
             var buildingCatalog = GrowUpBuildingCatalog();
+            var openTile = GrowUpOpenTileFilter(snapshot);
             var coord = CityPlacement.FindFreeCoord(
                 snapshot.Buildings,
                 buildingType,
                 buildingCatalog.SizeOf(buildingType),
                 buildingCatalog.SizeOf,
-                rejected);
+                rejected,
+                openTile);
+            if (coord is null && openTile is not null)
+            {
+                lock (_growUpLock)
+                {
+                    _growUpRejectedBuildingTypes.Add(buildingType);
+                    _growUpRejectedUntil[buildingType] = Monotonic.Now + 10 * 60;
+                }
+                EmitGrowUpState(true, "temporarily_blocked",
+                    $"No free opened tile for {name} (#{buildingType}) yet; waiting for more of the shelter to open.",
+                    buildingType, 1,
+                    buildingName: name);
+                ScheduleGrowUp(60);
+                return;
+            }
+
             if (coord is null)
             {
                 PauseGrowUpTarget(
@@ -7025,6 +7689,25 @@ public sealed class BackendService : IDisposable
                 buildingType, 1, estimated,
                 buildingName: name);
             ScheduleGrowUp(10);
+        }
+
+        /// <summary>Tiles the account may build on, or null when the shelter rules are unknown.</summary>
+        private Func<int, int, bool>? GrowUpOpenTileFilter(CityInfoSnapshot snapshot)
+        {
+            var areas = GrowUpShelterAreas();
+            var castleLevel = snapshot.Buildings
+                .Where(building => building.Type == CityGrowthPlanner.CastleBuildingType)
+                .Select(building => building.Level)
+                .DefaultIfEmpty(0u)
+                .Max();
+            if (areas is null || castleLevel == 0)
+                return null;
+
+            HashSet<uint> recorded;
+            lock (_shelterLock)
+                recorded = new HashSet<uint>(_recordedGuideIds);
+            var noobId = snapshot.NoobId;
+            return (x, y) => areas.IsCellOpen(x, y, noobId, castleLevel, recorded);
         }
 
         private void HandleCityCreateBuildingReply(byte[] body)
@@ -7356,6 +8039,7 @@ public sealed class BackendService : IDisposable
                         CityKnown = current.CityKnown,
                         QueueKnown = current.QueueKnown,
                         SecondQueueOpen = current.SecondQueueOpen,
+                        NoobId = current.NoobId,
                         ErrorCode = current.ErrorCode
                     };
                     _growUpSnapshotVersion++;
@@ -8695,6 +9379,13 @@ public sealed class BackendService : IDisposable
                 throw new ArgumentException("Auto Farm plan is invalid.");
             if (plan.Slots.Select(slot => slot.Index).Distinct().Count() != plan.Slots.Count)
                 throw new ArgumentException("Auto Farm plan contains duplicate slot indexes.");
+            foreach (var slot in plan.Slots)
+            {
+                slot.VehicleId = 0;
+                slot.TroopId = 0;
+                slot.TroopCount = 0;
+                slot.TargetPercent = 100;
+            }
 
             if (plan.Enabled && plan.ActivateAllOpenSlots)
             {
@@ -8725,6 +9416,9 @@ public sealed class BackendService : IDisposable
                         plan.Slots.Add(slot);
                     }
                     slot.Enabled = true;
+                    slot.VehicleId = 0;
+                    slot.TroopId = 0;
+                    slot.TroopCount = 0;
                 }
 
                 plan.ActivateAllOpenSlots = false;
@@ -8737,15 +9431,11 @@ public sealed class BackendService : IDisposable
             // manual formation is still skipped instead of being sent to the game.
             foreach (var slot in plan.Slots.Where(slot => slot.Enabled))
             {
-                var autoComposition = slot.Hero1 == 0 && slot.Hero2 == 0 && slot.TroopId == 0 &&
-                                      slot.TroopCount == 0 && slot.VehicleId == 0;
-                var completeManualComposition = slot.Hero1 != 0 && slot.TroopId != 0 &&
-                                                slot.TroopCount is > 0 and <= uint.MaxValue &&
-                                                (slot.Hero2 == 0 || slot.Hero2 != slot.Hero1);
+                var validHeroSelection = slot.Hero1 == 0 || slot.Hero2 == 0 || slot.Hero1 != slot.Hero2;
                 if (slot.Index < 0 || slot.Index >= plan.SlotLimit ||
                     slot.Resource is < 1 or > 4 ||
                     slot.NodeLevel > FarmCatalog.MaxNodeLevel(slot.Resource) ||
-                    (!autoComposition && !completeManualComposition) ||
+                    !validHeroSelection ||
                     slot.TargetPercent is < 10 or > 100)
                 {
                     slot.Enabled = false;
@@ -8793,7 +9483,7 @@ public sealed class BackendService : IDisposable
                 if (FarmRecallPolicy.RearmsRecalledSlots(planWasRunning, plan.Enabled))
                     _farmRecalledSlots.Clear();
                 if (plan.Enabled && !planWasRunning)
-                    _farmSingleHeroFallback = false;
+                    _farmSingleHeroFallbackSlots.Clear();
                 _farmVehicleDisabledSlots.Clear();
                 // And a fresh plan restarts the human simulator's clock.
                 _farmHumanSimDispatchAt.Clear();
@@ -8803,6 +9493,13 @@ public sealed class BackendService : IDisposable
             // pending auto-reconnect: the account stays as the user left it.
             if (!plan.Enabled || !plan.AutoDisconnectNextFarm)
                 CancelFarmAutoCycle();
+            if (!plan.Enabled)
+            {
+                lock (_farmLock)
+                    _farmWatchdog.Evaluate(DateTime.UtcNow, eligible: false, activeMarches: 0);
+                Interlocked.Increment(ref _farmWatchdogReconnectGeneration);
+                _farmWatchdogRestoreSnapshot = null;
+            }
 
             _farmWorkerStop = !plan.Enabled;
             _farmWake.Set();
@@ -8876,6 +9573,7 @@ public sealed class BackendService : IDisposable
                             if (_farmLastMapRejectionUtc != DateTime.MinValue &&
                                 DateTime.UtcNow - _farmLastMapRejectionUtc < TimeSpan.FromSeconds(30))
                             {
+                                CheckFarmWatchdog(plan);
                                 _farmWake.Reset();
                                 _farmWake.WaitOne(TimeSpan.FromSeconds(15));
                                 continue;
@@ -8886,6 +9584,7 @@ public sealed class BackendService : IDisposable
                                 mapRefreshRequired = true;
                                 if (_farmWorkerStop)
                                     break;
+                                CheckFarmWatchdog(plan);
                                 _farmWake.Reset();
                                 _farmWake.WaitOne(TimeSpan.FromSeconds(
                                     _farmLastMapRejectionUtc != DateTime.MinValue ? 45 : 15));
@@ -8930,6 +9629,7 @@ public sealed class BackendService : IDisposable
                         }
 
                         MaybeAutoDisconnectNextFarm(plan);
+                        CheckFarmWatchdog(plan);
                     }
                     catch (Exception exception) when (exception is IOException or ObjectDisposedException
                                                        or SocketException or InvalidOperationException
@@ -8947,6 +9647,371 @@ public sealed class BackendService : IDisposable
 
                 _farmWake.WaitOne(TimeSpan.FromSeconds(15));
             }
+        }
+
+        private void CheckFarmWatchdog(AutoFarmPlanPayload plan)
+        {
+            if (_game is null || _shutdown)
+                return;
+
+            var enabledSlotCount = plan.Slots.Count(slot => slot.Enabled && slot.Index < plan.SlotLimit);
+            var activeSlotPayloads = new List<AutoFarmSlotPayload>();
+            HashSet<int> activeSlots;
+            int activeMarchCount;
+            bool autoCyclePending;
+            lock (_farmLock)
+            {
+                autoCyclePending = _farmAutoCyclePending;
+                var activeTargets = _farmTargets.Targets
+                    .Where(target => target.Phase != FarmTargetPhase.Returning &&
+                                     (target.MarchIndex != 0 || target.MarchEntityId != 0 || target.Phase == FarmTargetPhase.Active))
+                    .ToArray();
+                var recentUnknownSlots = _farmOutcomeUnknownSinceUtc
+                    .Where(pair => DateTime.UtcNow - pair.Value < FarmOutcomeUnknownRecoveryWindow)
+                    .Select(pair => pair.Key);
+                activeSlots = activeTargets.Select(target => target.Slot.Index)
+                    .Concat(recentUnknownSlots)
+                    .Distinct()
+                    .ToHashSet();
+                activeMarchCount = activeSlots.Count;
+                foreach (var index in activeSlots)
+                {
+                    var active = _farmMarchCompositions.GetValueOrDefault(index) ??
+                                 activeTargets.FirstOrDefault(target => target.Slot.Index == index)?.Slot ??
+                                 plan.Slots.FirstOrDefault(slot => slot.Index == index);
+                    if (active is not null)
+                        activeSlotPayloads.Add(active);
+                }
+            }
+
+            if (autoCyclePending)
+                return;
+
+            var requiredIdleMarches = Math.Max(0, 3 - activeMarchCount);
+            HeroRecord[] heroes;
+            TroopRecord[] troops;
+            lock (_bountyLock)
+            {
+                heroes = _heroes.ToArray();
+                troops = _troops.ToArray();
+            }
+
+            var reservedTroops = new Dictionary<uint, ulong>();
+            var unavailableHeroes = new HashSet<ulong>();
+            foreach (var active in activeSlotPayloads)
+            {
+                if (active.Hero1 != 0)
+                    unavailableHeroes.Add(active.Hero1);
+                if (active.Hero2 != 0)
+                    unavailableHeroes.Add(active.Hero2);
+                var stacks = active.DispatchTroops.Count > 0
+                    ? active.DispatchTroops
+                    : active.TroopId != 0 && active.TroopCount != 0
+                        ? [new AutoFarmTroopStack(active.TroopId, active.TroopCount)]
+                        : [];
+                foreach (var stack in stacks)
+                {
+                    var reserved = reservedTroops.GetValueOrDefault(stack.TroopId);
+                    reservedTroops[stack.TroopId] = reserved + Math.Min(ulong.MaxValue - reserved, stack.Count);
+                }
+            }
+
+            ulong availableTroops = 0;
+            foreach (var group in troops.Where(troop => troop.Id is > 0 and <= uint.MaxValue)
+                         .GroupBy(troop => (uint)troop.Id))
+            {
+                if (FarmCatalog.LoadOf(group.Key) == 0)
+                    continue;
+                var owned = group.Aggregate(0UL, (total, troop) => total + Math.Min(ulong.MaxValue - total, troop.Count));
+                var reserved = reservedTroops.GetValueOrDefault(group.Key);
+                var free = owned > reserved ? owned - reserved : 0;
+                availableTroops += Math.Min(ulong.MaxValue - availableTroops, free);
+            }
+            var availableHeroes = heroes.Count(hero => hero.Level > 0 && hero.Id != 0 && !unavailableHeroes.Contains(hero.Id));
+            var enoughFreeArmy = requiredIdleMarches == 0 ||
+                                 (availableTroops >= (ulong)requiredIdleMarches && availableHeroes >= requiredIdleMarches);
+            var eligible = plan.Enabled && plan.SlotLimit >= 3 && enabledSlotCount >= 3 && enoughFreeArmy;
+
+            FarmWatchdogAction action;
+            lock (_farmLock)
+            {
+                if (!ReferenceEquals(_farmPlan, plan) || _farmAutoCyclePending)
+                    return;
+                action = _farmWatchdog.Evaluate(DateTime.UtcNow, eligible, activeMarchCount);
+            }
+
+            if (action == FarmWatchdogAction.RefreshState)
+            {
+                Log("Auto Farm watchdog: fewer than three active gathering marches; refreshing local march state and server map/city queues.", "warn");
+                Enqueue(new BackendCommand { Action = "farm_watchdog_refresh", Account = Id });
+            }
+            else if (action == FarmWatchdogAction.Reconnect)
+            {
+                var generation = Interlocked.Increment(ref _farmWatchdogReconnectGeneration);
+                Enqueue(new BackendCommand
+                {
+                    Action = "farm_watchdog_reconnect",
+                    Account = Id,
+                    FarmWatchdogGeneration = generation,
+                    FarmWatchdogAttempt = 1
+                });
+            }
+        }
+
+        private void HandleFarmWatchdogRefresh()
+        {
+            var game = _game;
+            AutoFarmPlanPayload? plan;
+            lock (_farmDispatchLock)
+            lock (_farmLock)
+            {
+                plan = _farmPlan;
+                if (game is null || plan is not { Enabled: true })
+                {
+                    _farmWatchdog.Evaluate(DateTime.UtcNow, eligible: false, activeMarches: 0);
+                    return;
+                }
+
+                _farmTargets.ClearTargets();
+                _farmOutcomeUnknownSinceUtc.Clear();
+                _farmMarchBusy.Clear();
+                _farmMarchCompositions.Clear();
+                _farmMarchEntities.Clear();
+                _farmMarchSlots.Clear();
+                _farmLastMapRequestUtc = DateTime.MinValue;
+                _farmLastMapRejectionUtc = DateTime.MinValue;
+                _farmMapSearchPending.Clear();
+                _farmMapSearchLastRequestUtc.Clear();
+            }
+
+            var cityRequested = RequestCityInfo(force: true);
+            _farmWake.Set();
+            if (!cityRequested)
+                Log("Auto Farm watchdog could not request fresh city queue state; it will continue with the reconnect check.", "warn");
+            Log("Auto Farm watchdog reset local march timers and requested a fresh map and city queue state. The army roster refresh is server-push-only and will be refreshed on reconnect if needed.", "warn");
+            lock (_farmLock)
+                _farmWatchdog.MarkRefreshCompleted(DateTime.UtcNow);
+        }
+
+        private FarmWatchdogAutomationSnapshot CaptureFarmWatchdogAutomationSnapshot()
+        {
+            AutoFarmPlanPayload? farmPlan;
+            lock (_farmLock)
+                farmPlan = _farmPlan;
+
+            bool cityGrowthEnabled;
+            lock (_cityGrowthLock)
+                cityGrowthEnabled = _cityGrowthEnabled;
+
+            bool growUpEnabled, growUpCityEnabled, growUpResearchEnabled, growUpHeroesEnabled, growUpUseBagResources;
+            lock (_growUpLock)
+            {
+                growUpEnabled = _growUpEnabled;
+                growUpCityEnabled = _growUpCityEnabled;
+                growUpResearchEnabled = _growUpResearchEnabled;
+                growUpHeroesEnabled = _growUpHeroesEnabled;
+                growUpUseBagResources = _growUpUseBagResources;
+            }
+
+            bool autoTrainEnabled;
+            uint autoTrainCount;
+            lock (_autoTrainLock)
+            {
+                autoTrainEnabled = _autoTrainEnabled;
+                autoTrainCount = _autoTrainCount;
+            }
+
+            bool refineryEnabled, refineryAutoPlant, refineryAutoHarvest, refineryAutoLevel;
+            lock (_refineryLock)
+            {
+                refineryEnabled = _refineryEnabled;
+                refineryAutoPlant = _refineryAutoPlant;
+                refineryAutoHarvest = _refineryAutoHarvest;
+                refineryAutoLevel = _refineryAutoLevel;
+            }
+
+            bool allianceHelpEnabled;
+            string allianceHelpMode;
+            lock (_helpLock)
+            {
+                allianceHelpEnabled = _helpEnabled;
+                allianceHelpMode = _helpMode;
+            }
+
+            return new FarmWatchdogAutomationSnapshot(
+                farmPlan, cityGrowthEnabled, growUpEnabled, growUpCityEnabled, growUpResearchEnabled,
+                growUpHeroesEnabled, growUpUseBagResources, autoTrainEnabled, autoTrainCount,
+                refineryEnabled, refineryAutoPlant, refineryAutoHarvest, refineryAutoLevel,
+                _autoSpin, _bountyAuto, allianceHelpEnabled, allianceHelpMode);
+        }
+
+        private void HandleFarmWatchdogReconnect(int generation, int attempt)
+        {
+            if (_shutdown || generation != Volatile.Read(ref _farmWatchdogReconnectGeneration))
+                return;
+
+            AutoFarmPlanPayload? currentPlan;
+            lock (_farmLock)
+            {
+                currentPlan = _farmPlan;
+                if (currentPlan is not { Enabled: true })
+                {
+                    _farmWatchdog.Evaluate(DateTime.UtcNow, eligible: false, activeMarches: 0);
+                    _farmWatchdogRestoreSnapshot = null;
+                    return;
+                }
+
+                var activeMarches = _farmTargets.Targets.Count(target =>
+                    target.Phase != FarmTargetPhase.Returning &&
+                    (target.MarchIndex != 0 || target.MarchEntityId != 0 || target.Phase == FarmTargetPhase.Active));
+                activeMarches += _farmOutcomeUnknownSinceUtc.Count(pair =>
+                    DateTime.UtcNow - pair.Value < FarmOutcomeUnknownRecoveryWindow);
+                if (activeMarches >= 3)
+                {
+                    _farmWatchdog.Evaluate(DateTime.UtcNow, eligible: true, activeMarches);
+                    return;
+                }
+            }
+
+            if (_game is not null && attempt > 1 && _farmWatchdogRestoreSnapshot is not null)
+            {
+                RestoreFarmWatchdogAutomations();
+                return;
+            }
+
+            _farmWatchdogRestoreSnapshot ??= CaptureFarmWatchdogAutomationSnapshot();
+            string? capturePath;
+            string? customHost;
+            lock (_farmLock)
+            {
+                capturePath = _lastCapturePath;
+                customHost = _lastCustomServerHost;
+            }
+
+            if (attempt == 1)
+            {
+                Log("Auto Farm watchdog: march state stayed below three after refresh; reconnecting the account.", "warn");
+                if (_game is not null)
+                {
+                    lock (_farmDispatchLock)
+                    {
+                        lock (_farmLock)
+                        {
+                            var activeMarches = _farmTargets.Targets.Count(target =>
+                                target.Phase != FarmTargetPhase.Returning &&
+                                (target.MarchIndex != 0 || target.MarchEntityId != 0 || target.Phase == FarmTargetPhase.Active));
+                            activeMarches += _farmOutcomeUnknownSinceUtc.Count(pair =>
+                                DateTime.UtcNow - pair.Value < FarmOutcomeUnknownRecoveryWindow);
+                            if (activeMarches >= 3)
+                            {
+                                _farmWatchdog.Evaluate(DateTime.UtcNow, eligible: true, activeMarches);
+                                _farmWatchdogRestoreSnapshot = null;
+                                return;
+                            }
+                            _farmWatchdog.MarkReconnectStarted(DateTime.UtcNow);
+                        }
+                        Disconnect("Auto Farm watchdog is reconnecting the account to resynchronize army and march queues.");
+                    }
+                }
+                else
+                {
+                    lock (_farmLock)
+                        _farmWatchdog.MarkReconnectStarted(DateTime.UtcNow);
+                }
+            }
+
+            try
+            {
+                if (Connect(capturePath ?? Id, customHost))
+                {
+                    RestoreFarmWatchdogAutomations();
+                    return;
+                }
+            }
+            catch (Exception exception)
+            {
+                Log($"Auto Farm watchdog reconnect attempt {attempt} failed: {exception.Message}", "warn");
+            }
+
+            if (attempt < 5)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(60));
+                    if (!_shutdown && generation == Volatile.Read(ref _farmWatchdogReconnectGeneration))
+                        Enqueue(new BackendCommand
+                        {
+                            Action = "farm_watchdog_reconnect",
+                            Account = Id,
+                            FarmWatchdogGeneration = generation,
+                            FarmWatchdogAttempt = attempt + 1
+                        });
+                });
+            }
+            else
+            {
+                Log("Auto Farm watchdog: five reconnect attempts failed; automation settings are retained for the next successful login.", "error");
+                ScheduleAutoConnect();
+            }
+        }
+
+        private void RestoreFarmWatchdogAutomations()
+        {
+            var snapshot = _farmWatchdogRestoreSnapshot;
+            if (snapshot is null || _game is null)
+                return;
+            _farmWatchdogRestoreSnapshot = null;
+
+            void Restore(string name, Action action)
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception exception)
+                {
+                    Log($"Auto Farm watchdog could not restore {name}: {exception.Message}", "error");
+                }
+            }
+
+            if (snapshot.FarmPlan is { Enabled: true } farmPlan)
+            {
+                lock (_farmLock)
+                    _farmPlan = farmPlan;
+                Restore("Auto Farm", () =>
+                {
+                    EnsureFarmWorker();
+                    _farmWake.Set();
+                    EmitAutoFarmStatus("started", detail: "Auto Farm resumed after watchdog reconnect.");
+                });
+            }
+            if (snapshot.CityGrowthEnabled)
+                Restore("City Growth", ToggleCityGrowth);
+            if (snapshot.GrowUpEnabled)
+                Restore("GrowUP", () => StartGrowUp(
+                    snapshot.GrowUpCityEnabled ? "city" : null,
+                    snapshot.GrowUpResearchEnabled,
+                    snapshot.GrowUpHeroesEnabled,
+                    snapshot.GrowUpUseBagResources));
+            if (snapshot.AutoTrainEnabled)
+                Restore("Auto Training", () => StartAutoTrain(snapshot.AutoTrainCount));
+            if (snapshot.RefineryEnabled)
+            {
+                var mode = $"plant={(snapshot.RefineryAutoPlant ? 1 : 0)};" +
+                           $"harvest={(snapshot.RefineryAutoHarvest ? 1 : 0)};" +
+                           $"levelup={(snapshot.RefineryAutoLevel ? 1 : 0)}";
+                Restore("Refinery", () => StartRefinery(mode));
+            }
+            if (snapshot.AutoSpin)
+                Restore("Bounty Wheel", () => SetAutoSpin(true));
+            if (snapshot.BountyAuto && snapshot.FarmPlan is not { Enabled: true })
+                Restore("Bounty", () => SetBountyAuto(true));
+            if (snapshot.AllianceHelpEnabled)
+                Restore("Alliance Auto Help", () =>
+                {
+                    SetAllianceHelpMode(snapshot.AllianceHelpMode);
+                    SetAllianceAutoHelp(true);
+                });
         }
 
         // ---- Auto Disconnect For Next Farm ----------------------------------
@@ -8999,9 +10064,20 @@ public sealed class BackendService : IDisposable
             return null;
         }
 
-        private static ulong FarmMarchLoad(AutoFarmSlotPayload slot) =>
-            FarmCatalog.LoadOf(slot.TroopId) * slot.TroopCount +
-            (slot.VehicleId != 0 && slot.VehicleId != slot.TroopId ? FarmCatalog.LoadOf(slot.VehicleId) : 0UL);
+        private static ulong FarmMarchLoad(AutoFarmSlotPayload slot)
+        {
+            var troopStacks = slot.DispatchTroops.Count > 0
+                ? slot.DispatchTroops
+                : [new AutoFarmTroopStack(slot.TroopId, slot.TroopCount)];
+            var load = troopStacks.Aggregate(0UL, (total, stack) =>
+            {
+                var stackLoad = FarmCatalog.LoadOf(stack.TroopId) * stack.Count;
+                return total + Math.Min(ulong.MaxValue - total, stackLoad);
+            });
+            if (slot.VehicleId != 0 && troopStacks.All(stack => stack.TroopId != slot.VehicleId))
+                load += Math.Min(ulong.MaxValue - load, FarmCatalog.LoadOf(slot.VehicleId));
+            return load;
+        }
 
         private static ulong CalculateTroopCountForRemainingStock(
             ulong remainingResource,
@@ -11293,7 +12369,6 @@ public sealed class BackendService : IDisposable
 
             HeroRecord? hero1 = null;
             HeroRecord? hero2 = null;
-            ulong ownedTroops = 0;
             ulong ownedVehicles = 0;
             var automaticSecondHeroRequired = false;
             FarmTargetMachine[] activeTargets;
@@ -11301,6 +12376,7 @@ public sealed class BackendService : IDisposable
             HashSet<ulong> unavailableHeroes;
             Dictionary<uint, ulong> reservedTroops;
             bool singleHeroFallback;
+            bool otherSlotsAwaitingLeader;
             lock (_farmLock)
             {
                 activeTargets = _farmTargets.Targets
@@ -11320,7 +12396,11 @@ public sealed class BackendService : IDisposable
                     .Concat(outstandingSlots)
                     .DistinctBy(active => active.Index)
                     .ToArray();
-                singleHeroFallback = _farmSingleHeroFallback;
+                var activeSlotIndexes = activeSlots.Select(active => active.Index).ToHashSet();
+                otherSlotsAwaitingLeader = _farmPlan is { Enabled: true } currentPlan &&
+                    currentPlan.Slots.Any(candidate => candidate.Enabled && candidate.Index < currentPlan.SlotLimit &&
+                        candidate.Index != slot.Index && !activeSlotIndexes.Contains(candidate.Index));
+                singleHeroFallback = _farmSingleHeroFallbackSlots.Contains(slot.Index);
                 foreach (var expiredHero in _farmRejectedHeroesUntilUtc
                              .Where(pair => pair.Value <= DateTime.UtcNow)
                              .Select(pair => pair.Key)
@@ -11340,30 +12420,28 @@ public sealed class BackendService : IDisposable
                     .Where(heroId => heroId != 0)
                     .Concat(_farmRejectedHeroesUntilUtc.Keys)
                     .ToHashSet();
-                reservedTroops = activeSlots
-                    .Where(active => active.TroopId != 0 && active.TroopCount != 0)
-                    .GroupBy(active => active.TroopId)
-                    .ToDictionary(group => group.Key, group => group.Aggregate(0UL,
-                        (total, active) => total + Math.Min(ulong.MaxValue - total, active.TroopCount)));
+                reservedTroops = new Dictionary<uint, ulong>();
+                foreach (var active in activeSlots)
+                {
+                    var activeTroops = active.DispatchTroops.Count > 0
+                        ? active.DispatchTroops
+                        : active.TroopId != 0 && active.TroopCount != 0
+                            ? [new AutoFarmTroopStack(active.TroopId, active.TroopCount)]
+                            : [];
+                    foreach (var activeTroop in activeTroops)
+                    {
+                        var reserved = reservedTroops.GetValueOrDefault(activeTroop.TroopId);
+                        reservedTroops[activeTroop.TroopId] = reserved +
+                            Math.Min(ulong.MaxValue - reserved, activeTroop.Count);
+                    }
+                }
                 foreach (var rejectedTroop in _farmRejectedTroopsUntilUtc.Keys)
                     reservedTroops[rejectedTroop] = ulong.MaxValue;
             }
 
-            var automaticComposition = slot.Hero1 == 0 && slot.Hero2 == 0 && slot.TroopId == 0 &&
-                                      slot.TroopCount == 0 && slot.VehicleId == 0;
-            var hasPartialComposition = slot.Hero1 != 0 || slot.Hero2 != 0 || slot.TroopId != 0 ||
-                                       slot.TroopCount != 0 || slot.VehicleId != 0;
-            if (hasPartialComposition && (slot.Hero1 == 0 || slot.TroopId == 0 || slot.TroopCount == 0))
-            {
-                if (ShouldReportFarmIssue(slot.Index))
-                    EmitAutoFarmStatus("error", slot,
-                        detail: "Leave all troop and hero fields empty for automatic selection, or complete the manual formation.");
-                return;
-            }
-
-            if (!automaticComposition &&
-                (unavailableHeroes.Contains(slot.Hero1) ||
-                 (slot.Hero2 != 0 && unavailableHeroes.Contains(slot.Hero2))))
+            var automaticComposition = slot.Hero1 == 0 && slot.Hero2 == 0;
+            if ((!automaticComposition && slot.Hero1 != 0 && unavailableHeroes.Contains(slot.Hero1)) ||
+                (slot.Hero2 != 0 && unavailableHeroes.Contains(slot.Hero2)))
             {
                 if (ShouldReportFarmIssue(slot.Index))
                     EmitAutoFarmStatus("waiting_formation", slot,
@@ -11377,51 +12455,21 @@ public sealed class BackendService : IDisposable
             {
                 heroes = _heroes.ToArray();
                 troopsRoster = _troops.ToArray();
-                if (!automaticComposition)
-                {
-                    hero1 = heroes.FirstOrDefault(hero => hero.Id == slot.Hero1);
-                    if (slot.Hero2 != 0)
-                        hero2 = heroes.FirstOrDefault(hero => hero.Id == slot.Hero2);
-                    ownedTroops = troopsRoster.FirstOrDefault(troop => troop.Id == slot.TroopId)?.Count ?? 0;
-                    if (slot.VehicleId != 0 && slot.VehicleId != slot.TroopId)
-                        ownedVehicles = troopsRoster.FirstOrDefault(troop => troop.Id == slot.VehicleId)?.Count ?? 0;
-                }
+                ownedVehicles = 0;
             }
 
-            var troopId = slot.TroopId;
-            var troopCount = slot.TroopCountForDispatch;
-            var troopLoad = FarmCatalog.LoadOf(troopId);
-            if (automaticComposition)
+            lock (_cityGrowthLock)
             {
-                var remainingForMarch = target.RemainingResource ?? FarmCatalog.ApproximateMaxFarmNodeResourceStock;
-                var capacity = FarmCatalog.MarchCapacity(castleLevel);
-                var composition = AutoFarmCompositionPlanner.Select(
-                    heroes,
-                    troopsRoster,
-                    unavailableHeroes,
-                    reservedTroops,
-                    capacity,
-                    remainingForMarch,
-                    slot.TargetPercent,
-                    maxHeroes: singleHeroFallback ? 1 : 2);
-                if (composition is null)
-                {
-                    if (ShouldReportFarmIssue(slot.Index))
-                        EmitAutoFarmStatus("waiting_formation", slot,
-                            detail: "No available hero and load-capable troop stack can fill this resource march.");
-                    return;
-                }
-
-                hero1 = heroes.FirstOrDefault(hero => hero.Id == composition.HeroId);
-                automaticSecondHeroRequired = composition.Hero2Id != 0;
-                if (automaticSecondHeroRequired)
-                    hero2 = heroes.FirstOrDefault(hero => hero.Id == composition.Hero2Id);
-                troopId = composition.TroopId;
-                troopCount = composition.TroopCount;
-                troopLoad = FarmCatalog.LoadOf(troopId);
-                ownedTroops = troopsRoster.FirstOrDefault(troop => troop.Id == troopId)?.Count ?? 0;
+                var currentCastleLevel = _citySnapshot?.Buildings
+                    .Where(building => building.Type == CityGrowthPlanner.CastleBuildingType)
+                    .Select(building => building.Level)
+                    .DefaultIfEmpty(0u)
+                    .Max() ?? 0;
+                if (currentCastleLevel > 0)
+                    castleLevel = currentCastleLevel;
             }
 
+            var remainingForMarch = target.RemainingResource ?? FarmCatalog.ApproximateMaxFarmNodeResourceStock;
             if (target.RemainingResource is { } remainingResource)
             {
                 var reservedNodeLoad = activeTargets
@@ -11431,11 +12479,10 @@ public sealed class BackendService : IDisposable
                         var activeLoad = FarmMarchLoad(active.Slot);
                         return total + Math.Min(ulong.MaxValue - total, activeLoad);
                     });
-                var remainingAfterReservations = reservedNodeLoad >= remainingResource
+                remainingForMarch = reservedNodeLoad >= remainingResource
                     ? 0UL
                     : remainingResource - reservedNodeLoad;
-
-                if (remainingAfterReservations == 0)
+                if (remainingForMarch == 0)
                 {
                     if (ShouldReportFarmIssue(slot.Index))
                     {
@@ -11447,16 +12494,41 @@ public sealed class BackendService : IDisposable
                     }
                     return;
                 }
-
-                troopCount = CalculateTroopCountForRemainingStock(
-                    remainingAfterReservations,
-                    troopLoad,
-                    troopCount);
             }
 
+            var maxTroopCount = FarmCatalog.MarchCapacity(castleLevel);
+            var composition = AutoFarmCompositionPlanner.Select(
+                heroes,
+                troopsRoster,
+                unavailableHeroes,
+                reservedTroops,
+                maxTroopCount,
+                remainingForMarch,
+                targetPercent: 100,
+                maxHeroes: singleHeroFallback ? 1 : 2,
+                reserveGatherersForOtherMarchLeaders: otherSlotsAwaitingLeader,
+                preferredHero1: slot.Hero1,
+                preferredHero2: singleHeroFallback ? 0 : slot.Hero2);
+            if (composition is null)
+            {
+                if (ShouldReportFarmIssue(slot.Index))
+                    EmitAutoFarmStatus("waiting_formation", slot,
+                        detail: "No available hero and load-capable troop stack can fill this resource march.");
+                return;
+            }
+
+            hero1 = heroes.FirstOrDefault(hero => hero.Id == composition.HeroId);
+            automaticSecondHeroRequired = composition.Hero2Id != 0;
+            if (automaticSecondHeroRequired)
+                hero2 = heroes.FirstOrDefault(hero => hero.Id == composition.Hero2Id);
+            var troopStacks = composition.Troops.Count > 0
+                ? composition.Troops
+                : [new AutoFarmTroopStack(composition.TroopId, composition.TroopCount)];
+            var troopId = troopStacks[0].TroopId;
+            var troopCount = troopStacks[0].Count;
+
             if (hero1 is null || (slot.Hero2 != 0 && hero2 is null) ||
-                (automaticSecondHeroRequired && hero2 is null) ||
-                troopCount > ownedTroops || troopCount > uint.MaxValue)
+                (automaticSecondHeroRequired && hero2 is null))
             {
                 if (ShouldReportFarmIssue(slot.Index))
                     EmitAutoFarmStatus("error", slot,
@@ -11464,12 +12536,22 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
-            var reservedTroopCount = reservedTroops.GetValueOrDefault(troopId);
-            if (troopCount > ownedTroops - Math.Min(ownedTroops, reservedTroopCount))
+            var ownedTroopCounts = troopsRoster
+                .GroupBy(troop => troop.Id)
+                .ToDictionary(group => group.Key, group => group.Aggregate(0UL,
+                    (total, troop) => total + Math.Min(ulong.MaxValue - total, troop.Count)));
+            foreach (var stack in troopStacks)
             {
-                if (ShouldReportFarmIssue(slot.Index))
-                    EmitAutoFarmStatus("waiting_formation", slot);
-                return;
+                var owned = ownedTroopCounts.GetValueOrDefault(stack.TroopId);
+                var reserved = reservedTroops.GetValueOrDefault(stack.TroopId);
+                var available = owned > reserved ? owned - reserved : 0;
+                if (stack.Count > available || stack.Count > uint.MaxValue)
+                {
+                    if (ShouldReportFarmIssue(slot.Index))
+                        EmitAutoFarmStatus("waiting_formation", slot,
+                            detail: "The selected troop stacks are no longer available for this march.");
+                    return;
+                }
             }
 
             // The vehicle square holds one of two different things:
@@ -11482,7 +12564,9 @@ public sealed class BackendService : IDisposable
             // e.g. a plan copied from an account with the Custom Hub) is
             // dropped for this march instead of failing the dispatch with
             // server error 16605 on every retry.
-            var troops = new List<(uint TroopId, ulong Count)>();
+            var troops = troopStacks
+                .Select(stack => (stack.TroopId, stack.Count))
+                .ToList();
             uint specialVehicleId = 0;
             uint effectiveVehicleId = 0;
             bool vehicleDisabled;
@@ -11518,18 +12602,25 @@ public sealed class BackendService : IDisposable
                 }
                 else if (FarmCatalog.IsVehicle(slot.VehicleId))
                 {
-                    var reservedVehicles = activeSlots
-                        .Where(active => active.VehicleId == slot.VehicleId && active.VehicleId != active.TroopId)
-                        .Aggregate(0UL, (total, active) => total + 1);
-                    if (ownedVehicles <= reservedVehicles)
+                    if (troops.Any(stack => stack.TroopId == slot.VehicleId))
                     {
-                        if (ShouldReportFarmIssue(slot.Index))
-                            EmitAutoFarmStatus("waiting_formation", slot);
-                        return;
+                        effectiveVehicleId = slot.VehicleId;
                     }
+                    else
+                    {
+                        var reservedVehicles = activeSlots
+                            .Where(active => active.VehicleId == slot.VehicleId && active.VehicleId != active.TroopId)
+                            .Aggregate(0UL, (total, active) => total + 1);
+                        if (ownedVehicles <= reservedVehicles)
+                        {
+                            if (ShouldReportFarmIssue(slot.Index))
+                                EmitAutoFarmStatus("waiting_formation", slot);
+                            return;
+                        }
 
-                    troops.Add((slot.VehicleId, 1));
-                    effectiveVehicleId = slot.VehicleId;
+                        troops.Add((slot.VehicleId, 1));
+                        effectiveVehicleId = slot.VehicleId;
+                    }
                 }
                 else if (ShouldReportFarmIssue(slot.Index))
                 {
@@ -11538,7 +12629,6 @@ public sealed class BackendService : IDisposable
                 }
             }
 
-            troops.Add((troopId, troopCount));
             var request = Protocol.BuildCreateMarchRequest(
                 target.X,
                 target.Y,
@@ -11572,7 +12662,8 @@ public sealed class BackendService : IDisposable
                 VehicleId = effectiveVehicleId,
                 TroopId = troopId,
                 TroopCount = troopCount,
-                TargetPercent = 100
+                TargetPercent = 100,
+                DispatchTroops = troopStacks
             };
 
             // The whole dispatch (register target → drain stale replies → send →
@@ -11643,8 +12734,7 @@ public sealed class BackendService : IDisposable
                         // MapSearch refreshes the candidate on the next attempt; node loss or rejection is not retained.
                         var heroBusy = reply.ErrorCode == HeroBusyMarchErrorCode;
                         var armyBusy = reply.ErrorCode == ArmyBusyMarchErrorCode;
-                        var secondHeroRejected = reply.ErrorCode == 5607 && automaticComposition &&
-                                                 dispatchedSlot.Hero2 != 0;
+                        var secondHeroRejected = reply.ErrorCode == 5607 && dispatchedSlot.Hero2 != 0;
                         var busyArmy = heroBusy || armyBusy;
                         // 16605 (vehicle equip error) / 16620 (vehicle not open):
                         // the configured vehicle cannot be equipped by this
@@ -11660,6 +12750,8 @@ public sealed class BackendService : IDisposable
                         string? detail = null;
                         lock (_farmLock)
                         {
+                            if (busyArmy)
+                                _farmWatchdog.RecordQueueError(DateTime.UtcNow);
                             // 5017: the blocking march can stay out for hours, so its
                             // retry ladders from the 2 min floor. 5043: the army is
                             // home within minutes of the node freeing, so a flat 25 s
@@ -11667,7 +12759,7 @@ public sealed class BackendService : IDisposable
                             if (vehicleEquip)
                                 _farmVehicleDisabledSlots.Add(slot.Index);
                             if (secondHeroRejected)
-                                _farmSingleHeroFallback = true;
+                                _farmSingleHeroFallbackSlots.Add(slot.Index);
                             var rejectedFormationUntil = DateTime.UtcNow.AddMinutes(5);
                             if (heroBusy && slot.Hero1 == 0)
                             {
@@ -11685,7 +12777,7 @@ public sealed class BackendService : IDisposable
                                     : armyBusy ? TimeSpan.FromSeconds(25) : null);
                             var classes = _farmTargets.ServerErrorClasses(slot.Index);
                             detail = secondHeroRejected
-                                ? $"The server rejected the automatic two-hero formation (error 5607); retrying with one hero in {(int)delay.TotalSeconds}s."
+                                ? $"The server rejected the two-hero formation (error 5607); retrying with the selected commander only in {(int)delay.TotalSeconds}s."
                                 : heroBusy
                                 ? $"One of this slot's heroes is already leading another march; recall it or pick a different hero. Retry in {(int)delay.TotalSeconds}s."
                                 : armyBusy
@@ -14434,6 +15526,13 @@ public sealed class BackendService : IDisposable
             }
         }
 
+        private static bool IsShelterPush(ushort opcode) =>
+            opcode is Protocol.PlayerAllNoviceRecordNotice
+                or Protocol.ChessBoardCurCellNotice
+                or Protocol.ChessBoardZoneInfoNotice
+                or Protocol.TaskCityTaskUpdateNotice
+                or Protocol.TaskInfoReply;
+
         private void ReceiveFrame(ushort opcode, byte[] body)
         {
             LogFrame(opcode, body);
@@ -14662,7 +15761,41 @@ public sealed class BackendService : IDisposable
                     HandleMailOperatorReply(body);
                     break;
                 case Protocol.TaskInfoReply:
+                    HandleCityTaskInfo(body);
                     HandleShelterTaskInfoReply();
+                    break;
+                case Protocol.TaskCityTaskUpdateNotice:
+                    HandleCityTaskUpdate(body);
+                    break;
+                case Protocol.PlayerAllNoviceRecordNotice:
+                    HandleNoviceRecordNotice(body);
+                    break;
+                case Protocol.NoviceRecordAck:
+                    HandleShelterStepReply(ShelterStepKind.FogRecord, body);
+                    break;
+                case Protocol.TaskCityCostReply:
+                    HandleShelterStepReply(ShelterStepKind.TaskCost, body);
+                    break;
+                case Protocol.TaskCityTaskAwardReply:
+                    HandleShelterStepReply(ShelterStepKind.TaskClaim, body);
+                    break;
+                case Protocol.ChessBoardCurCellNotice:
+                    HandleChessBoardCurCellNotice(body);
+                    break;
+                case Protocol.ChessBoardZoneInfoNotice:
+                    HandleChessBoardZoneInfoNotice(body);
+                    break;
+                case Protocol.ChessBoardClearZoneReply:
+                    HandleShelterStepReply(ShelterStepKind.ZoneClear, body);
+                    break;
+                case Protocol.ChessBoardFinishFuncReply:
+                    HandleShelterStepReply(ShelterStepKind.ChessFunction, body);
+                    break;
+                case Protocol.NewbieKsBattleStageInfoReply:
+                    HandleKsBattleStageInfoReply(body);
+                    break;
+                case Protocol.NewbieKsBattleFightStageReply:
+                    HandleShelterStepReply(ShelterStepKind.KsFight, body);
                     break;
                 case Protocol.TaskMainTaskUpdateNotice:
                 case Protocol.TaskOpenChapterNotice:
@@ -14675,9 +15808,6 @@ public sealed class BackendService : IDisposable
                     break;
                 case Protocol.TaskChapterAwardReply:
                     HandleShelterTaskAwardReply(body, "MsgGS2CLTaskChapterAwardReply");
-                    break;
-                case Protocol.MistAutoOpenReply:
-                    HandleMistAutoOpenReply(body);
                     break;
                 case Protocol.MistOpenNotice:
                 case Protocol.MistCleanNotice:
@@ -15794,6 +16924,9 @@ public sealed class BackendService : IDisposable
                 // two; the wait is capped so a server that streams frames
                 // without ever announcing it cannot hold the account, and
                 // its connect slot, for the full minute.
+                // Login and the handshake read and discard frames; keep the
+                // shelter pushes so they can be replayed once the reader starts.
+                game.RetainPushes(IsShelterPush);
                 game.Login(playerId, session.LoginSession!, deviceId!, armyTimeout: Left(20.0));
                 if (superseded())
                 {
@@ -15867,6 +17000,11 @@ public sealed class BackendService : IDisposable
                 _game = game;
                 // A session that came up ends any Auto Connect failure streak.
                 Interlocked.Exchange(ref _autoConnectFailures, 0);
+                var retained = game.TakeRetainedPushes();
+                if (retained.Count > 0)
+                    Log($"Replaying {retained.Count} shelter push(es) received during login.");
+                foreach (var (retainedOpcode, retainedBody) in retained)
+                    ReceiveFrame(retainedOpcode, retainedBody);
                 StartReader(game);
                 _onConnected?.Invoke();
                 RequestCityInfo();
@@ -15919,6 +17057,7 @@ public sealed class BackendService : IDisposable
                 _manualHeroExpUsesPending.Clear();
             }
 
+            ResetShelterState();
             CancelSpinPending();
             CompleteGiftStep(new GiftStepReply(-1, 0, 0, 0, 0), force: true);
             CompleteAllianceTechStep(new AllianceTechStepReply(-1, null, null), force: true);
@@ -15947,8 +17086,7 @@ public sealed class BackendService : IDisposable
                 _autoTrainNextActionAt.Clear();
                 _autoTrainCandidateIndexes.Clear();
                 _autoTrainRejectedArmyIds.Clear();
-                _autoTrainLastAcceptedArmyIds.Clear();
-                _autoTrainBatchLimits.Clear();
+                _autoTrainChoices.Clear();
                 _autoTrainAcceptedWork.Clear();
                 _autoTrainMissingBarracksLogged = false;
                 _autoTrainNextCityRefreshAt = 0;
@@ -16005,6 +17143,7 @@ public sealed class BackendService : IDisposable
                 _citySnapshot = null;
             }
 
+            ResetShelterState();
             lock (_growUpLock)
             {
                 _techLevels.Clear();
@@ -16278,6 +17417,7 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
+            RestoreFarmWatchdogAutomations();
             Volatile.Write(ref _autoConnectQueued, 0);
         }
 

@@ -16,14 +16,10 @@ namespace FesticalDoomsday.Client.Views;
 
 /// <summary>
 /// The Auto Farm form of one account: five march cards, one per game march
-/// slot, and a roster to pick from. Selection is click-to-place — no drag
-/// and drop (which does not work on every platform): clicking one of a
-/// card's squares (a hero, the troop, or the optional vehicle) marks it
-/// with a coloured box, and clicking a roster row then places that hero or
-/// unit into the marked square; clicking another row replaces it. A slider
-/// sets how many of the stack march out. The card's live state chip comes
-/// from the backend's slot snapshot; a march out can be recalled from its
-/// card.
+/// slot. Each slot can pin heroes from a portrait grid or leave them on Auto;
+/// troop type and count are always calculated from the live army, node stock,
+/// and castle troop capacity. The card's live state chip comes from the
+/// backend's slot snapshot; a march out can be recalled from its card.
 ///
 /// The rules the game enforces are mirrored here before the plan is sent: a
 /// hero leads only one march (a hero claimed by a slot is dimmed for the
@@ -156,7 +152,7 @@ public partial class AutoFarmWindow : Window
 
     public void ShowFarmStatus(string text, string level) => SetStatus(text, level);
 
-    /// <summary>Live-plan sanity: no hero planned twice, no stack overcommitted (when the roster is known). Null means OK.</summary>
+    /// <summary>Live-plan sanity: no selected hero is assigned to two simultaneous marches.</summary>
     private string? ValidateLivePlan()
     {
         var slots = SlotCount();
@@ -179,19 +175,6 @@ public partial class AutoFarmWindow : Window
                 heroOwners[hero] = index;
             }
 
-            if (_account?.HasFarmRoster == true &&
-                slot.TroopCount > TroopsStillFree(slot.TroopId, index))
-            {
-                return Localizer.Instance.Format("AutoFarmTroopsTaken", index + 1,
-                    Number(slot.TroopCount), Number(TroopsStillFree(slot.TroopId, index)));
-            }
-
-            if (_account?.SpecialVehiclesKnown == true &&
-                slot.VehicleId != 0 && FarmCatalog.IsSpecialVehicle(slot.VehicleId) &&
-                _account.FarmSpecialVehicles.All(vehicle => vehicle.Id != slot.VehicleId))
-            {
-                return Localizer.Instance["AutoFarmSpecialVehicleNotOwned"];
-            }
         }
 
         return null;
@@ -227,10 +210,6 @@ public partial class AutoFarmWindow : Window
     /// <summary>How many marches the game gives this castle level (including the plan's VIP slot).</summary>
     private uint SlotCount() => FarmCatalog.MarchSlots(PlannedCastleLevel(), vipBonus: Plan.VipBonus);
 
-    /// <summary>The load one march of this castle level can carry.</summary>
-
-    private ulong MarchCapacity() => FarmCatalog.MarchCapacity(PlannedCastleLevel());
-
     private uint NodeLevelFor(AutoFarmSlotPlan plan)
     {
         var highest = FarmCatalog.MaxNodeLevel(plan.Resource);
@@ -242,15 +221,13 @@ public partial class AutoFarmWindow : Window
 
     // ---- the rules: heroes are unique, troops are shared -------------------
 
-    /// <summary>Whether a slot is either fully automatic or has a complete manual composition.</summary>
+    /// <summary>Whether the slot's manual hero selections are valid.</summary>
     private static bool SlotIsReady(AutoFarmSlotPlan slot)
     {
-        var automatic = slot.Hero1 == 0 && slot.Hero2 == 0 && slot.TroopId == 0 &&
-                        slot.TroopCount == 0 && slot.VehicleId == 0;
-        return automatic || slot.TroopId != 0 && slot.TroopCount > 0 && slot.Hero1 != 0;
+        return slot.Hero1 == 0 || slot.Hero2 == 0 || slot.Hero1 != slot.Hero2;
     }
 
-    /// <summary>An enabled resource slot with an automatic or complete manual composition participates.</summary>
+    /// <summary>An enabled resource slot with valid pinned heroes participates.</summary>
     private static bool SlotParticipates(AutoFarmSlotPlan slot) =>
         slot.Enabled && slot.Resource is >= 1 and <= 4 && SlotIsReady(slot);
 
@@ -391,6 +368,15 @@ public partial class AutoFarmWindow : Window
         var resourceRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         resourceRow.Children.Add(BuildResourceChips(index, ui));
 
+        ui.Hero1Selector = BuildHeroSelector(index, assistant: false);
+        ui.Hero2Selector = BuildHeroSelector(index, assistant: true);
+        var heroRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,8,*") };
+        var commanderField = BuildHeroField(Localizer.Instance["AutoFarmHeroOneId"], ui.Hero1Selector);
+        var assistantField = BuildHeroField(Localizer.Instance["AutoFarmHeroTwoId"], ui.Hero2Selector);
+        heroRow.Children.Add(commanderField);
+        Grid.SetColumn(assistantField, 2);
+        heroRow.Children.Add(assistantField);
+
         // ---- count slider (kept for compatibility with live refresh logic) ----
         ui.CountText = new TextBlock
         {
@@ -457,6 +443,7 @@ public partial class AutoFarmWindow : Window
 
         ui.Body = new StackPanel { Spacing = 9 };
         ui.Body.Children.Add(resourceRow);
+        ui.Body.Children.Add(heroRow);
         ui.Body.Children.Add(nodeLevelRow);
 
         var content = new StackPanel { Spacing = 9 };
@@ -508,6 +495,177 @@ public partial class AutoFarmWindow : Window
     }
 
     private static Control BuildSpacer() => new Border { Width = 8 };
+
+    private static Control BuildHeroField(string label, Button selector)
+    {
+        var stack = new StackPanel { Spacing = 4 };
+        stack.Children.Add(new TextBlock { Text = label, FontSize = 10.5 });
+        stack.Children.Add(selector);
+        return stack;
+    }
+
+    private Button BuildHeroSelector(int index, bool assistant) => new()
+    {
+        HorizontalAlignment = HorizontalAlignment.Stretch,
+        Height = 52,
+        Padding = new Thickness(5, 3),
+        Flyout = BuildHeroFlyout(index, assistant)
+    };
+
+    private Flyout BuildHeroFlyout(int index, bool assistant)
+    {
+        var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
+        var flyout = new Flyout();
+        wrap.Children.Add(BuildHeroOption(null, index, assistant, flyout));
+        foreach (var hero in _account?.FarmHeroes ?? [])
+            wrap.Children.Add(BuildHeroOption(hero, index, assistant, flyout));
+
+        var selected = assistant ? Plan.Slots[index].Hero2 : Plan.Slots[index].Hero1;
+        if (selected != 0 && (_account?.FarmHeroes.All(hero => hero.Id != selected) ?? true))
+            wrap.Children.Add(BuildHeroOption(new AutoFarmHeroRow { Id = selected }, index, assistant, flyout));
+
+        flyout.Content = new Border
+        {
+            Width = 360,
+            MaxHeight = 340,
+            Padding = new Thickness(8),
+            Background = Brush("CardGradientBrush"),
+            BorderBrush = Brush("LineBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Child = new ScrollViewer { Content = wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
+        };
+        return flyout;
+    }
+
+    private Button BuildHeroOption(AutoFarmHeroRow? hero, int index, bool assistant, Flyout flyout)
+    {
+        var isGatherer = hero is not null && AutoFarmCompositionPlanner.IsGatherer(
+            new HeroRecord { Id = hero.Id, Level = hero.Level });
+        var tile = new StackPanel
+        {
+            Width = 74,
+            Spacing = 2,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        if (hero is null)
+        {
+            tile.Children.Add(new TextBlock
+            {
+                Text = "⚙",
+                FontSize = 24,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+            tile.Children.Add(new TextBlock
+            {
+                Text = Localizer.Instance["AutoFarmNodeLevelAuto"],
+                FontSize = 9,
+                TextAlignment = TextAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+        }
+        else
+        {
+            var portrait = Portraits.Hero(hero.Id);
+            tile.Children.Add(portrait is not null
+                ? new Image { Source = portrait, Width = 40, Height = 40, Stretch = Stretch.UniformToFill }
+                : new TextBlock { Text = "◉", FontSize = 24, HorizontalAlignment = HorizontalAlignment.Center });
+            tile.Children.Add(new TextBlock
+            {
+                Text = FarmNameBook.Hero(hero.Id) ?? $"#{hero.Id}",
+                FontSize = 8,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                TextAlignment = TextAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+            tile.Children.Add(new TextBlock
+            {
+                Text = $"Lv {hero.Level}" + (isGatherer ? $" · {Localizer.Instance["AutoFarmGathererBadge"]}" : string.Empty),
+                FontSize = 8,
+                Foreground = isGatherer ? Brush("AccentBrush") : Brush("MutedBrush"),
+                TextAlignment = TextAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+        }
+
+        var option = new Button { Content = tile, Width = 82, Height = 86, Margin = new Thickness(2), Padding = new Thickness(2) };
+        option.Click += (_, _) =>
+        {
+            var heroId = hero?.Id ?? 0;
+            var slot = Plan.Slots[index];
+            var otherHero = assistant ? slot.Hero1 : slot.Hero2;
+            var otherSlot = heroId == 0 ? -1 : SlotClaimingHero(heroId);
+            if (heroId != 0 && (heroId == otherHero || otherSlot >= 0 && otherSlot != index))
+            {
+                SetStatus(Localizer.Instance.Format("AutoFarmHeroShared",
+                    FarmNameBook.Hero(heroId) ?? $"#{heroId}", Math.Max(0, otherSlot) + 1, index + 1), "error");
+                return;
+            }
+
+            if (assistant)
+                slot.Hero2 = heroId;
+            else
+                slot.Hero1 = heroId;
+            flyout.Hide();
+            RefreshHeroChoices(index);
+            RefreshAllSlots();
+            ScheduleSave();
+        };
+        ToolTip.SetTip(option, hero is null
+            ? Localizer.Instance["AutoFarmNodeLevelAuto"]
+            : hero.Line + (isGatherer ? $" · {Localizer.Instance["AutoFarmGathererBadge"]}" : string.Empty));
+        return option;
+    }
+
+    private void RefreshHeroChoices(int index)
+    {
+        var slot = Plan.Slots[index];
+        var ui = _slots[index];
+        RefreshHeroSelector(ui.Hero1Selector, slot.Hero1, index, assistant: false);
+        RefreshHeroSelector(ui.Hero2Selector, slot.Hero2, index, assistant: true);
+    }
+
+    private void RefreshHeroSelector(Button button, ulong selectedHero, int index, bool assistant)
+    {
+        var hero = _account?.FarmHeroes.FirstOrDefault(candidate => candidate.Id == selectedHero);
+        button.Content = BuildHeroSelectorContent(hero, selectedHero);
+        button.Flyout = BuildHeroFlyout(index, assistant);
+    }
+
+    private Control BuildHeroSelectorContent(AutoFarmHeroRow? hero, ulong selectedHero)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        var portrait = selectedHero == 0 ? null : Portraits.Hero(selectedHero);
+        row.Children.Add(portrait is not null
+            ? new Image { Source = portrait, Width = 34, Height = 34, Stretch = Stretch.UniformToFill }
+            : new TextBlock { Text = selectedHero == 0 ? "⚙" : "◉", FontSize = 20, VerticalAlignment = VerticalAlignment.Center });
+        row.Children.Add(new TextBlock
+        {
+            Text = selectedHero == 0
+                ? Localizer.Instance["AutoFarmNodeLevelAuto"]
+                : FarmNameBook.Hero(selectedHero) ?? $"#{selectedHero}",
+            FontSize = 9,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        return row;
+    }
+
+    private bool ClearComboItems(ComboBox combo)
+    {
+        try
+        {
+            combo.SelectedIndex = -1;
+            combo.SelectedItem = null;
+            combo.Items.Clear();
+            return true;
+        }
+        catch (ArgumentOutOfRangeException exception)
+        {
+            SetStatus($"Could not refresh Auto Farm choices: {exception.Message}", "error");
+            return false;
+        }
+    }
 
     /// <summary>One clickable pick square of a card: a hero (1 or 2), the troop (0), or the vehicle.</summary>
     private Border BuildSquare(int index, int squareKind)
@@ -695,6 +853,7 @@ public partial class AutoFarmWindow : Window
         if (_pickedSlot == index && (locked || !slot.Enabled))
             _pickedSlot = -1;
 
+        RefreshHeroChoices(index);
         FillSquare(ui.Hero1Square, slot.Hero1, hero: true, squareKind: 1, index);
         FillSquare(ui.Hero2Square, slot.Hero2, hero: true, squareKind: 2, index);
         FillSquare(ui.TroopSquare, slot.TroopId, hero: false, squareKind: 0, index);
@@ -1121,7 +1280,8 @@ public partial class AutoFarmWindow : Window
         try
         {
             var ui = _slots[index];
-            ui.NodeLevelCombo.Items.Clear();
+            if (!ClearComboItems(ui.NodeLevelCombo))
+                return;
             ui.NodeLevelCombo.Items.Add(new ComboBoxItem
             {
                 Content = Localizer.Instance["AutoFarmNodeLevelAuto"],
@@ -1182,7 +1342,9 @@ public partial class AutoFarmWindow : Window
     private void ToggleSlot(int index)
     {
         var slot = Plan.Slots[index];
-        slot.ClearFormation();
+        slot.VehicleId = 0;
+        slot.TroopId = 0;
+        slot.TroopCount = 0;
         if (!slot.Enabled)
         {
             // Re-arming a slot must not save a plan the backend will reject
@@ -1378,12 +1540,12 @@ public partial class AutoFarmWindow : Window
     private void LoadPlan()
     {
         var plan = Plan;
-        // Normalize a stored percent into an absolute count once, so the
-        // panel and the dispatched plan always agree on the troop count.
         foreach (var slot in plan.Slots)
         {
-            slot.ClearFormation();
-            slot.TargetPercent = Math.Clamp(slot.TargetPercent, 10, 100);
+            slot.VehicleId = 0;
+            slot.TroopId = 0;
+            slot.TroopCount = 0;
+            slot.TargetPercent = 100;
         }
 
         UpdatePlanCaption();
@@ -1511,13 +1673,6 @@ public partial class AutoFarmWindow : Window
                 if (!SlotParticipates(slot))
                     continue;
 
-                if (slot.TroopCount > TroopsStillFree(slot.TroopId, index))
-                {
-                    SetStatus(Localizer.Instance.Format("AutoFarmTroopsTaken", index + 1,
-                        Number(slot.TroopCount), Number(TroopsStillFree(slot.TroopId, index))), "error");
-                    return;
-                }
-
                 foreach (var hero in new[] { slot.Hero1, slot.Hero2 })
                 {
                     if (hero == 0)
@@ -1532,6 +1687,9 @@ public partial class AutoFarmWindow : Window
                     heroOwners[hero] = index;
                 }
 
+                slot.VehicleId = 0;
+                slot.TroopId = 0;
+                slot.TroopCount = 0;
                 ready++;
             }
 
@@ -1621,6 +1779,8 @@ public partial class AutoFarmWindow : Window
         public TextBlock StateText = null!;
         public Border Hero1Square = null!;
         public Border Hero2Square = null!;
+        public Button Hero1Selector = null!;
+        public Button Hero2Selector = null!;
         public Border TroopSquare = null!;
         public Border VehicleSquare = null!;
         public Slider Slider = null!;

@@ -463,6 +463,7 @@
     "AutoFarmNoCatalog": "Таблицы фарма отсутствуют в этой сборке; запустите инструмент каталога и пересоберите.",
     "AutoFarmHeroLine": "Герой #{0} · Ур. {1}",
     "AutoFarmHeroLineNamed": "{0} #{1} · Ур. {2}",
+    "AutoFarmGathererBadge": "Сборщик",
     "AutoFarmTroopLineNamed": "{0} #{1} · есть {2} · груз {3}",
     "AutoFarmVehicleLineNamed": "{0} #{1} · есть {2} · груз {3}",
     "AutoFarmTroopLine": "Войско #{0} · есть {1} · груз {2}",

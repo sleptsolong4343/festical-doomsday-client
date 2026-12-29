@@ -51,6 +51,7 @@ public partial class MainWindow : Window
     private readonly object _logFileLock = new();
 
     private BackendBridge? _bridge;
+    private EmbeddedTelegramBotHost? _telegramBotHost;
     private TransportWindow? _transportWindow;
     private GrowUpWindow? _growUpWindow;
     private readonly HashSet<string> _growUpResourcePromptIds = new(StringComparer.Ordinal);
@@ -158,6 +159,14 @@ public partial class MainWindow : Window
         ApplyConsoleVisibility();
         AddLog(Localizer.Instance.Format("TextApplicationReadyCredentialsStored"));
         LoadAccounts();
+        try
+        {
+            EnsureTelegramBotHost();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        {
+            AddLog($"Telegram bot could not be started: {exception.Message}", "error");
+        }
         RefreshUi();
         _memoryTimer.Interval = TimeSpan.FromSeconds(1);
         _memoryTimer.Tick += (_, _) => UpdateMemoryUsage();
@@ -179,6 +188,8 @@ public partial class MainWindow : Window
             _memoryTimer.Stop();
             _logFlushTimer.Stop();
             Localizer.Instance.LanguageChanged -= OnLanguageChanged;
+            _telegramBotHost?.Dispose();
+            _telegramBotHost = null;
             _bridge?.Dispose();
             _bridge = null;
             _selfProcess.Dispose();
@@ -363,8 +374,30 @@ public partial class MainWindow : Window
 
     private async void TelegramControlSettings_Click(object? sender, RoutedEventArgs e)
     {
-        var dialog = new TelegramControlSettingsWindow();
-        await dialog.ShowDialog(this);
+        try
+        {
+            var host = EnsureTelegramBotHost();
+            var dialog = new TelegramControlSettingsWindow(host.Settings, () => host.RestartAsync());
+            await dialog.ShowDialog(this);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        {
+            AddLog($"Could not open Telegram bot settings: {exception.Message}", "error");
+        }
+    }
+
+    private EmbeddedTelegramBotHost EnsureTelegramBotHost()
+    {
+        if (_telegramBotHost is not null)
+            return _telegramBotHost;
+
+        var host = new EmbeddedTelegramBotHost(
+            EnsureBridge(),
+            AccountStore.DefaultRegistryPath,
+            TelegramControlSettingsStore.ClientAppDataPath);
+        _telegramBotHost = host;
+        host.RestartAsync().GetAwaiter().GetResult();
+        return host;
     }
 
     /// <summary>
@@ -946,11 +979,11 @@ public partial class MainWindow : Window
                     NodeLevel = nodeLevel,
                     Hero1 = slot.Hero1,
                     Hero2 = slot.Hero2,
-                    VehicleId = slot.VehicleId,
-                    TroopId = slot.TroopId,
-                    TroopCount = slot.TroopCount,
-                    // The card's slider already carries the real amount; the
-                    // march always leaves with what the user picked.
+                    VehicleId = 0,
+                    TroopId = 0,
+                    TroopCount = 0,
+                    // Troop count and type are selected from the live roster;
+                    // fill the march to its full calculated capacity.
                     TargetPercent = 100
                 };
             }).ToList()
@@ -976,7 +1009,7 @@ public partial class MainWindow : Window
         for (var index = 0; index < slots.Count && index < AutoFarmSettings.MaxSlots; index++)
         {
             var slot = slots[index];
-            if (slot.Enabled && slot.TroopId != 0 && slot.TroopCount > 0 && slot.Hero1 != 0)
+            if (slot.Enabled)
             {
                 account.SetFarmSlotStatus(index, Localizer.Instance["AutoFarmStateGathering"], "success",
                     () => Localizer.Instance["AutoFarmStateGathering"]);

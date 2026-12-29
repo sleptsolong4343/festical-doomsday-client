@@ -135,6 +135,27 @@ public class FarmPolicyTests
     }
 
     [Fact]
+    public void FarmCatalog_EffectiveLoadReplacesStaleDefaultWithTroopRankCapacity()
+    {
+        Assert.Equal(16UL, FarmCatalog.EffectiveLoad(new FarmTroopDefinition
+        {
+            Id = 113, Type = 1, Rank = 3, Load = 100
+        }));
+        Assert.Equal(12UL, FarmCatalog.EffectiveLoad(new FarmTroopDefinition
+        {
+            Id = 141, Type = 1, Rank = 1, Load = 8
+        }));
+        Assert.Equal(20UL, FarmCatalog.EffectiveLoad(new FarmTroopDefinition
+        {
+            Id = 120, Type = 2, Rank = 5, Load = 20
+        }));
+        Assert.Equal(32UL, FarmCatalog.EffectiveLoad(new FarmTroopDefinition
+        {
+            Id = 301, Type = FarmCatalog.VehicleType, Rank = 1, Load = 32
+        }));
+    }
+
+    [Fact]
     public void AutoComposition_SelectsAvailableHeroAndFitsTroopsWithinMarchCapacity()
     {
         var troop = FarmCatalog.Troops
@@ -157,7 +178,108 @@ public class FarmPolicyTests
         Assert.Equal(11UL, formation!.HeroId);
         Assert.Equal(10UL, formation.Hero2Id);
         Assert.Equal(troop.Id, formation.TroopId);
-        Assert.True(formation.TroopCount * troop.Load <= capacity);
+        Assert.True(formation.TroopCount <= capacity);
+        Assert.True(formation.TroopCount * FarmCatalog.LoadOf(troop.Id) <= capacity + FarmCatalog.LoadOf(troop.Id));
+    }
+
+    [Fact]
+    public void AutoComposition_UsesGatherersExclusivelyUntilNoneRemain()
+    {
+        var troop = FarmCatalog.Troops
+            .First(candidate => candidate.Type != FarmCatalog.VehicleType && candidate.Load > 0);
+        var heroes = new[]
+        {
+            new HeroRecord { Id = 9001, Level = 60, BattlePower = 100_000 },
+            new HeroRecord { Id = 1018, Level = 20, BattlePower = 1_000 },
+            new HeroRecord { Id = 9002, Level = 55, BattlePower = 80_000 }
+        };
+        var troops = new[] { new TroopRecord { Id = troop.Id, Count = 100_000 } };
+        var capacity = FarmCatalog.MarchCapacity(40);
+
+        var twoGatherers = AutoFarmCompositionPlanner.Select(
+            heroes, troops, new HashSet<ulong>(), new Dictionary<uint, ulong>(), capacity, capacity);
+        var reservedLeader = AutoFarmCompositionPlanner.Select(
+            heroes, troops, new HashSet<ulong>(), new Dictionary<uint, ulong>(), capacity, capacity,
+            reserveGatherersForOtherMarchLeaders: true);
+        var combatFallback = AutoFarmCompositionPlanner.Select(
+            heroes.Where(hero => hero.Id != 1018), troops, new HashSet<ulong>(),
+            new Dictionary<uint, ulong>(), capacity, capacity);
+
+        Assert.NotNull(twoGatherers);
+        Assert.Equal(1018UL, twoGatherers!.HeroId);
+        Assert.True(AutoFarmCompositionPlanner.IsGatherer(
+            new HeroRecord { Id = 1018, Level = 1 }));
+        Assert.True(AutoFarmCompositionPlanner.IsGatherer(
+            new HeroRecord { Id = 1002, Level = 1 }));
+        Assert.NotNull(reservedLeader);
+        Assert.Equal(0UL, reservedLeader!.Hero2Id);
+        Assert.NotNull(combatFallback);
+        Assert.Equal(9001UL, combatFallback.HeroId);
+    }
+
+    [Fact]
+    public void AutoComposition_UsesExplicitHeroPairInsteadOfAutomaticSelection()
+    {
+        var troop = FarmCatalog.Troops
+            .First(candidate => candidate.Type != FarmCatalog.VehicleType && candidate.Load > 0);
+        var formation = AutoFarmCompositionPlanner.Select(
+            [
+                new HeroRecord { Id = 9001, Level = 60 },
+                new HeroRecord { Id = 1018, Level = 20 },
+                new HeroRecord { Id = 9002, Level = 50 }
+            ],
+            [new TroopRecord { Id = troop.Id, Count = 100_000 }],
+            new HashSet<ulong>(), new Dictionary<uint, ulong>(),
+            FarmCatalog.MarchCapacity(40), FarmCatalog.MarchCapacity(40),
+            preferredHero1: 9001, preferredHero2: 9002);
+
+        Assert.NotNull(formation);
+        Assert.Equal(9001UL, formation!.HeroId);
+        Assert.Equal(9002UL, formation.Hero2Id);
+    }
+
+    [Fact]
+    public void AutoComposition_AllowsAutomaticLeaderWithManuallySelectedAssistant()
+    {
+        var troop = FarmCatalog.Troops
+            .First(candidate => candidate.Type != FarmCatalog.VehicleType && candidate.Load > 0);
+        var formation = AutoFarmCompositionPlanner.Select(
+            [
+                new HeroRecord { Id = 9001, Level = 60 },
+                new HeroRecord { Id = 1018, Level = 20 },
+                new HeroRecord { Id = 9002, Level = 50 }
+            ],
+            [new TroopRecord { Id = troop.Id, Count = 100_000 }],
+            new HashSet<ulong>(), new Dictionary<uint, ulong>(),
+            FarmCatalog.MarchCapacity(40), FarmCatalog.MarchCapacity(40),
+            preferredHero2: 9002);
+
+        Assert.NotNull(formation);
+        Assert.Equal(1018UL, formation!.HeroId);
+        Assert.Equal(9002UL, formation.Hero2Id);
+    }
+
+    [Fact]
+    public void AutoComposition_UsesFullTileStockAndCapsAtMarchTroopCapacity()
+    {
+        var capacity = FarmCatalog.MarchCapacity(40);
+        var troop = FarmCatalog.Troops
+            .First(candidate => candidate.Type is 1 or 2 or 3);
+        var effectiveLoad = FarmCatalog.LoadOf(troop.Id);
+        var troops = new[] { new TroopRecord { Id = troop.Id, Count = ulong.MaxValue } };
+        var heroes = new[] { new HeroRecord { Id = 10, Level = 1 } };
+
+        var fullTile = AutoFarmCompositionPlanner.Select(
+            heroes, troops, new HashSet<ulong>(), new Dictionary<uint, ulong>(), capacity, 1_100_000);
+        var overCapacityTile = AutoFarmCompositionPlanner.Select(
+            heroes, troops, new HashSet<ulong>(), new Dictionary<uint, ulong>(), capacity, ulong.MaxValue);
+
+        Assert.NotNull(fullTile);
+        Assert.Equal(1_100_000 / effectiveLoad + (1_100_000 % effectiveLoad == 0 ? 0UL : 1UL),
+            fullTile!.TroopCount);
+        Assert.True(fullTile.TroopCount > 11_000);
+        Assert.NotNull(overCapacityTile);
+        Assert.Equal(capacity, overCapacityTile!.TroopCount);
     }
 
     [Fact]

@@ -454,9 +454,9 @@ public sealed class AccountSession : INotifyPropertyChanged
         }
     }
 
-    /// <summary>True when at least one saved slot has a complete manual march composition.</summary>
+    /// <summary>True when at least one saved slot has a manually selected commander.</summary>
     public bool FarmHasCompleteSlot => AutoFarm.Slots.Any(slot =>
-        slot.Enabled && slot.Hero1 != 0 && slot.TroopId != 0 && slot.TroopCount > 0);
+        slot.Enabled && slot.Hero1 != 0);
 
     /// <summary>True when a resource slot is enabled; the backend can select its formation automatically.</summary>
     public bool FarmHasConfiguredSlot => AutoFarm.Slots.Any(slot =>

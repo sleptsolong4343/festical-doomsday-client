@@ -92,7 +92,7 @@
 
             </StackPanel>
 
-            <!-- The backend automatically assigns available heroes and troops. -->
+            <!-- Slot heroes are chosen from portrait grids; troop type and count stay automatic. -->
             <Grid Grid.Row="1" ColumnDefinitions="0,0,*">
 
                 <!-- Retained as named controls for compatibility with the view code, but manual selection is disabled. -->
@@ -105,7 +105,7 @@
                                     Click="HeroesTab_Click"
                                     AutomationProperties.Name="{loc:Loc Key=AutoFarmHeroesTab}" />
                             <Button x:Name="TroopsTab" Classes="secondary" Padding="10,5" FontSize="11"
-                                    Click="TroopsTab_Click"
+                                    Click="TroopsTab_Click" IsVisible="False"
                                     AutomationProperties.Name="{loc:Loc Key=AutoFarmTroopsTab}" />
                         </StackPanel>
                         <!-- the roster scrolls on its own: the cards never move it -->

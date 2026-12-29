@@ -463,6 +463,7 @@
     "AutoFarmNoCatalog": "The farm tables are missing from this build; run the catalog tool and build again.",
     "AutoFarmHeroLine": "Hero #{0} · Lv {1}",
     "AutoFarmHeroLineNamed": "{0} #{1} · Lv {2}",
+    "AutoFarmGathererBadge": "Gatherer",
     "AutoFarmTroopLineNamed": "{0} #{1} · {2} owned · load {3}",
     "AutoFarmVehicleLineNamed": "{0} #{1} · {2} owned · load {3}",
     "AutoFarmTroopLine": "Troop #{0} · {1} owned · load {2}",

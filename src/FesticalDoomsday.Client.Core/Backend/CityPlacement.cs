@@ -6,7 +6,8 @@ namespace FesticalDoomsday.Client.Backend;
 /// Position, and the search walks outward ring by ring from the castle (or
 /// the first positioned building). Coordinates the server already refused for
 /// this building type are skipped, so a rejected placement advances to the
-/// next candidate instead of retrying the same tile.
+/// next candidate instead of retrying the same tile. When an open-tile test is
+/// given, the whole footprint must pass it.
 /// </summary>
 public static class CityPlacement
 {
@@ -17,7 +18,8 @@ public static class CityPlacement
         uint buildingType,
         uint newSize,
         Func<uint, uint> sizeOf,
-        IReadOnlySet<(uint BuildingType, int X, int Y)> rejected)
+        IReadOnlySet<(uint BuildingType, int X, int Y)> rejected,
+        Func<int, int, bool>? isOpen = null)
     {
         var occupied = new List<(int X, int Y, int Side)>();
         CityBuildingInfo? anchorBuilding = null;
@@ -52,6 +54,8 @@ public static class CityPlacement
                         continue;
                     if (occupied.Any(rect => Overlaps(x, y, newSide, rect.X, rect.Y, rect.Side)))
                         continue;
+                    if (isOpen is not null && !FootprintOpen(x, y, newSide, isOpen))
+                        continue;
                     return (x, y);
                 }
             }
@@ -61,6 +65,20 @@ public static class CityPlacement
     }
 
     private static int Side(uint size) => size == 0 ? 1 : (int)size;
+
+    private static bool FootprintOpen(int x, int y, int side, Func<int, int, bool> isOpen)
+    {
+        for (var dx = 0; dx < side; dx++)
+        {
+            for (var dy = 0; dy < side; dy++)
+            {
+                if (!isOpen(x + dx, y + dy))
+                    return false;
+            }
+        }
+
+        return true;
+    }
 
     private static bool Overlaps(int ax, int ay, int aSide, int bx, int by, int bSide) =>
         ax < bx + bSide && bx < ax + aSide && ay < by + bSide && by < ay + aSide;

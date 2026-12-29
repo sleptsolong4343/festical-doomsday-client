@@ -3,8 +3,6 @@ using System.Text;
 using System.Text.Json;
 using FesticalDoomsday.Client.Services;
 using FesticalDoomsday.Server.Backend;
-using FesticalDoomsday.Server.Events;
-using FesticalDoomsday.Server.Telegram;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.Logging.Console;
@@ -78,6 +76,7 @@ public sealed class ApiServer : IAsyncDisposable
         builder.Services.AddSingleton<EventHub>();
         builder.Services.AddSingleton<IBackendSession>(backendSession ?? new BackendBridgeSession());
         builder.Services.AddSingleton<BackendHost>();
+        builder.Services.AddSingleton<ITelegramControlBackend>(provider => provider.GetRequiredService<BackendHost>());
         builder.Services.AddSingleton(accountStore ?? new AccountStore(AccountStore.DefaultRegistryPath));
         builder.Services.AddSingleton(telegramSettingsStore ?? new TelegramControlSettingsStore());
         builder.Services.AddSingleton<TelegramControlBotService>();

@@ -39,6 +39,18 @@ public sealed class FarmHeroDefinition
 
     /// <summary>1 to 5; higher quality heroes give the bigger gathering buffs.</summary>
     public uint Quality { get; init; }
+
+    public string? Specialization { get; init; }
+
+    public string? Specialty { get; init; }
+
+    public string? Talent { get; init; }
+
+    public string? TalentTag { get; init; }
+
+    public List<string> Tags { get; init; } = [];
+
+    public List<string> TalentTags { get; init; } = [];
 }
 
 /// <summary>One level of a world resource node (a farm around the castle).</summary>
@@ -282,8 +294,27 @@ public static class FarmCatalog
     public static string? SpecialVehicleName(uint vehicleId) =>
         SpecialVehicleNames.GetValueOrDefault(vehicleId);
 
-    /// <summary>How much one unit of this stack carries; 0 for an unknown unit.</summary>
-    public static ulong LoadOf(uint troopId) => Troop(troopId)?.Load ?? 0;
+    /// <summary>
+    /// Effective Auto Farm load per unit. Infantry, archers and support troops
+    /// use the game's 12–25 load range; clamp stale runtime catalogs that report
+    /// a generic 100 instead of the troop's actual capacity.
+    /// </summary>
+    public static ulong LoadOf(uint troopId) => EffectiveLoad(Troop(troopId));
+
+    public static ulong EffectiveLoad(FarmTroopDefinition? troop)
+    {
+        if (troop is null)
+            return 0;
+        if (troop.Type is not (1 or 2 or 3))
+            return troop.Load;
+        if (troop.Load is >= 12 and <= 25)
+            return troop.Load;
+
+        // Older runtime catalogs sometimes supplied a generic 100 capacity;
+        // derive its replacement from the game's troop rank instead.
+        var rankCapacity = 10UL + (ulong)troop.Rank * 2;
+        return Math.Clamp(rankCapacity, 12UL, 25UL);
+    }
 
     /// <summary>The farm levels the game defines for one resource type.</summary>
     public static IReadOnlyList<FarmNodeDefinition> NodesOf(uint resourceType) =>
@@ -357,6 +388,7 @@ public static class FarmCatalog
     /// <summary>Approximate maximum resources in one farm node, used to estimate troop-count ceilings.</summary>
     public static ulong ApproximateMaxFarmNodeResourceStock { get; }
 
+    /// <summary>Maximum number of troops a single march can carry at this castle level.</summary>
     public static ulong MarchCapacity(uint castleLevel)
     {
         if (CastleRows.Count == 0)

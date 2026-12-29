@@ -163,10 +163,12 @@ public sealed class AutoFarmPlanStore
                     slot.NodeLevel = stored.NodeLevel;
                     slot.Hero1 = stored.Hero1;
                     slot.Hero2 = stored.Hero2;
-                    slot.VehicleId = stored.VehicleId;
-                    slot.TroopId = stored.TroopId;
-                    slot.TroopCount = stored.TroopCount;
-                    slot.TargetPercent = Math.Clamp(stored.TargetPercent, 10, 100);
+                    // Army size and type are now chosen from the live roster;
+                    // discard legacy manual values while preserving hero picks.
+                    slot.VehicleId = 0;
+                    slot.TroopId = 0;
+                    slot.TroopCount = 0;
+                    slot.TargetPercent = 100;
                 }
 
                 return true;
@@ -257,10 +259,10 @@ public sealed class AutoFarmPlanStore
                 ["node_level"] = slot.NodeLevel,
                 ["hero1"] = slot.Hero1,
                 ["hero2"] = slot.Hero2,
-                ["vehicle_id"] = slot.VehicleId,
-                ["troop_id"] = slot.TroopId,
-                ["troop_count"] = slot.TroopCount,
-                ["target_percent"] = Math.Clamp(slot.TargetPercent, 10, 100)
+                ["vehicle_id"] = 0,
+                ["troop_id"] = 0,
+                ["troop_count"] = 0,
+                ["target_percent"] = 100
             });
         }
 

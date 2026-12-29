@@ -16,6 +16,8 @@ public sealed class BackendBridge : IDisposable
     private readonly Action<string>? _onLine;
     private volatile bool _disposed;
 
+    public event Action<string>? OutputReceived;
+
     public BackendBridge(Action<JsonElement> onEvent)
     {
         _onEvent = onEvent;
@@ -50,14 +52,17 @@ public sealed class BackendBridge : IDisposable
 
     private void HandleLine(string line)
     {
-        if (!_disposed)
-            _onLine?.Invoke(line);
+        if (_disposed)
+            return;
+        OutputReceived?.Invoke(line);
+        _onLine?.Invoke(line);
     }
 
     private void HandleOutput(string line)
     {
         if (_disposed)
             return;
+        OutputReceived?.Invoke(line);
         try
         {
             using var document = JsonDocument.Parse(line);

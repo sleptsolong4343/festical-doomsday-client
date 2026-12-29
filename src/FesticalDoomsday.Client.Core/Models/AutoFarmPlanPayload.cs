@@ -40,6 +40,8 @@ public sealed class AutoFarmPlanPayload
     public List<AutoFarmSlotPayload> Slots { get; set; } = [];
 }
 
+public sealed record AutoFarmTroopStack(uint TroopId, ulong Count);
+
 public sealed class AutoFarmSlotPayload
 {
     [JsonPropertyName("index")]
@@ -71,6 +73,9 @@ public sealed class AutoFarmSlotPayload
 
     [JsonPropertyName("target_percent")]
     public int TargetPercent { get; set; } = 100;
+
+    [JsonIgnore]
+    public IReadOnlyList<AutoFarmTroopStack> DispatchTroops { get; set; } = [];
 
     [JsonIgnore]
     public ulong TroopCountForDispatch

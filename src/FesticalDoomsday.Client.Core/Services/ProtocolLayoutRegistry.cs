@@ -367,9 +367,90 @@ public static class ProtocolLayoutRegistry
             {
                 ["ErrorCode"] = 99
             },
-            ["MsgGS2CLMistAutoOpenReply"] = new Dictionary<string, int>
+            ["MsgCL2GSNoviceRecordStepRequest"] = new Dictionary<string, int>
             {
-                ["ErrorCode"] = 99
+                ["StepId"] = 1
+            },
+            ["MsgGS2CLNoviceRecordStepReply"] = new Dictionary<string, int>
+            {
+                ["StepId"] = 1, ["ErrorCode"] = 99
+            },
+            ["MsgGS2CLPlayerAllNoviceRecordNotice"] = new Dictionary<string, int>
+            {
+                ["GuideId"] = 1
+            },
+            ["MsgGS2CLTaskInfoReply"] = new Dictionary<string, int>
+            {
+                ["City"] = 4
+            },
+            ["CityTaskData"] = new Dictionary<string, int>
+            {
+                ["Tasks"] = 2
+            },
+            ["MsgGS2CLTaskCityTaskUpdateNotice"] = new Dictionary<string, int>
+            {
+                ["CityTasks"] = 1
+            },
+            ["MsgCL2GSTaskCityCostRequest"] = new Dictionary<string, int>
+            {
+                ["TaskId"] = 1
+            },
+            ["MsgCL2GSTaskClientActionCompleteRequest"] = new Dictionary<string, int>
+            {
+                ["TaskType"] = 1, ["TaskId"] = 2, ["Result"] = 3
+            },
+            ["MsgGS2CLNewbieChessBoardCurCellNotice"] = new Dictionary<string, int>
+            {
+                ["CellId"] = 1, ["CompletedFuncId"] = 2
+            },
+            ["MsgCL2GSNewbieChessBoardFinishFuncRequest"] = new Dictionary<string, int>
+            {
+                ["CellId"] = 1, ["FuncId"] = 2
+            },
+            ["MsgGS2CLNewbieChessBoardFinishFuncReply"] = new Dictionary<string, int>
+            {
+                ["ErrorCode"] = 1, ["FuncId"] = 3
+            },
+            ["MsgGS2CLNewbieChessBoardZoneInfoNotice"] = new Dictionary<string, int>
+            {
+                ["ZoneId"] = 1
+            },
+            ["MsgCL2GSNewbieChessBoardClearZoneRequest"] = new Dictionary<string, int>
+            {
+                ["ZoneId"] = 1
+            },
+            ["MsgGS2CLNewbieChessBoardClearZoneReply"] = new Dictionary<string, int>
+            {
+                ["ErrorCode"] = 1, ["ZoneId"] = 2
+            },
+            ["MsgGS2CLNewbieKsBattleStageInfoReply"] = new Dictionary<string, int>
+            {
+                ["ErrorCode"] = 1, ["LastChallengeFormation"] = 2, ["ClearedIndependentStage"] = 3,
+                ["ClearedTeachStage"] = 4, ["ClearedMainStage"] = 5, ["ClearedDailyStage"] = 6
+            },
+            ["MsgCL2GSNewbieKsBattleFightStageRequest"] = new Dictionary<string, int>
+            {
+                ["StageId"] = 1, ["ChallengeFormation"] = 2
+            },
+            ["MsgGS2CLNewbieKsBattleFightStageReply"] = new Dictionary<string, int>
+            {
+                ["ErrorCode"] = 1, ["StageId"] = 2
+            },
+            ["NewbieKsBattleChallengeFormation"] = new Dictionary<string, int>
+            {
+                ["ArmyArray"] = 1
+            },
+            ["MsgGS2CLTaskCityCostReply"] = new Dictionary<string, int>
+            {
+                ["ErrorCode"] = 1, ["TaskId"] = 2
+            },
+            ["MsgCL2GSTaskCityTaskAwardRequest"] = new Dictionary<string, int>
+            {
+                ["TaskId"] = 1
+            },
+            ["MsgGS2CLTaskCityTaskAwardReply"] = new Dictionary<string, int>
+            {
+                ["TaskId"] = 1, ["ErrorCode"] = 99
             },
             ["MsgCL2GSMistOpenBuildingMistRequest"] = new Dictionary<string, int>
             {
@@ -507,7 +588,7 @@ public static class ProtocolLayoutRegistry
             ["CarriageCapacityData"] = new Dictionary<string, int> { ["CarriageSendCount"] = 2, ["CarriageReceiveCount"] = 3, ["PlayerId"] = 4, ["TradingPostLevel"] = 5 },
             ["CarriageCapacityInfo"] = new Dictionary<string, int> { ["Datas"] = 1 },
             ["CarriageDetailedData"] = new Dictionary<string, int> { ["MarchIndex"] = 1, ["EntityId"] = 3, ["Tax"] = 5, ["Resource"] = 6 },
-            ["CityInfo"] = new Dictionary<string, int> { ["Buildings"] = 1 },
+            ["CityInfo"] = new Dictionary<string, int> { ["Buildings"] = 1, ["NoobId"] = 7 },
             ["GuildAssistDetail"] = new Dictionary<string, int> { ["PlayerId"] = 1, ["Item"] = 2, ["CompleteAssists"] = 3, ["WaitAssists"] = 4, ["MaxTimes"] = 5, ["HelpedTimes"] = 10, ["IsHelped"] = 11 },
             ["GuildAssistItem"] = new Dictionary<string, int> { ["Type"] = 1, ["Id"] = 2, ["Level"] = 3, ["Param"] = 4 },
             ["GuildBriefData"] = new Dictionary<string, int> { ["GuildId"] = 1, ["Name"] = 2, ["ShortName"] = 3 },
@@ -602,7 +683,15 @@ public static class ProtocolLayoutRegistry
             },
             ["Protomsg.TaskStatus"] = new Dictionary<string, int>
             {
-                ["KTaskStatusAward"] = 2, ["KTaskStatusComplete"] = 3
+                ["KTaskStatusExecute"] = 1, ["KTaskStatusAward"] = 2, ["KTaskStatusComplete"] = 3
+            },
+            ["Protomsg.TaskType"] = new Dictionary<string, int>
+            {
+                ["KTaskTypeCity"] = 8
+            },
+            ["Protomsg.ClientActionResultType"] = new Dictionary<string, int>
+            {
+                ["KClientActionResultSuccess"] = 1
             },
             ["Protomsg.EntityType"] = new Dictionary<string, int>
             {

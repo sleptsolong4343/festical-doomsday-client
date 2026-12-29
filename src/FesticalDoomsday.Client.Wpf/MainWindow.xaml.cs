@@ -37,6 +37,7 @@ public partial class MainWindow : Window
     }
     private readonly Process _process = Process.GetCurrentProcess();
     private BackendBridge? _bridge;
+    private EmbeddedTelegramBotHost? _telegramBotHost;
     private TransportWindow? _transportWindow;
     private GrowUpWindow? _growUpWindow;
     private BagWindow? _bagWindow;
@@ -112,6 +113,8 @@ public partial class MainWindow : Window
             _memoryTimer.Stop();
             _logFlushTimer.Stop();
             _logFile?.Dispose();
+            _telegramBotHost?.Dispose();
+            _telegramBotHost = null;
             _bridge?.Dispose();
             _bridge = null;
             _process.Dispose();
@@ -121,6 +124,14 @@ public partial class MainWindow : Window
         _consoleVisible = _verbosity != LogVerbosity.Off;
         ApplyConsoleVisibility();
         LoadAccounts();
+        try
+        {
+            EnsureTelegramBotHost();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        {
+            AddLog($"Telegram bot could not be started: {exception.Message}", "error");
+        }
         UpdateLogLevelButton();
         AddLog(Localizer.Instance.Format("TextApplicationReadyCredentialsStored"));
         RefreshUi();
@@ -891,7 +902,7 @@ public partial class MainWindow : Window
         for (var index = 0; index < slots.Count && index < AutoFarmSettings.MaxSlots; index++)
         {
             var slot = slots[index];
-            if (slot.Enabled && slot.TroopId != 0 && slot.TroopCount > 0 && slot.Hero1 != 0)
+            if (slot.Enabled)
             {
                 account.SetFarmSlotStatus(index, Localizer.Instance["AutoFarmStateGathering"], "success",
                     () => Localizer.Instance["AutoFarmStateGathering"]);
@@ -1073,10 +1084,9 @@ public partial class MainWindow : Window
         {
             AutoFarmPlanPayload? payload = null;
             // Validate in both states (parity with Avalonia): offline the
-            // roster-dependent checks skip themselves, but structural rules
-            // (hero/troop present, shared heroes, capacity, vehicle kind)
-            // must still reject a broken plan now — not surface as a silent
-            // farm failure at the next connect.
+            // roster-dependent checks skip themselves, but shared or missing
+            // manually pinned heroes must not surface as a silent farm failure
+            // at the next connect.
             {
                 var settings = account.AutoFarm;
                 // The server-reported castle level decides the slot count;
@@ -1086,7 +1096,6 @@ public partial class MainWindow : Window
                 var slotLimit = FarmCatalog.MarchSlots(castle, settings.VipBonus);
                 var configuredSlots = 0;
                 var heroOwners = new Dictionary<ulong, int>();
-                var troopUsage = new Dictionary<uint, ulong>();
                 var slotIndex = -1;
                 foreach (var slot in settings.Slots.Take((int)slotLimit))
                 {
@@ -1096,27 +1105,9 @@ public partial class MainWindow : Window
                     if (slot.Resource is < 1 or > 4)
                         throw new InvalidOperationException("Each enabled Auto Farm slot needs a resource type.");
 
-                    var autoComposition = slot.Hero1 == 0 && slot.Hero2 == 0 && slot.TroopId == 0 &&
-                                          slot.TroopCount == 0 && slot.VehicleId == 0;
-                    var hasManualComposition = slot.Hero1 != 0 || slot.Hero2 != 0 || slot.TroopId != 0 ||
-                                               slot.TroopCount != 0 || slot.VehicleId != 0;
-                    if (hasManualComposition && (slot.Hero1 == 0 || slot.TroopId == 0 || slot.TroopCount == 0))
-                        throw new InvalidOperationException("Leave all troop and hero fields empty for automatic selection, or complete the manual formation.");
-                    if (slot.TargetPercent is < 10 or > 100)
-                        throw new InvalidOperationException("Auto Farm fill percentage must be from 10 to 100.");
+                    slot.TargetPercent = 100;
 
-                    if (!autoComposition)
                     {
-                        ulong ownedCount = 0;
-                        var rosterKnown = account.IsConnected && account.FarmArmy.Count > 0;
-                        if (rosterKnown)
-                        {
-                            var ownedTroops = account.FarmArmy.FirstOrDefault(troop => troop.Id == slot.TroopId);
-                            if (ownedTroops is null || slot.TroopCount > ownedTroops.Count)
-                                throw new InvalidOperationException($"Slot troop count exceeds the available stack for troop {slot.TroopId}.");
-                            ownedCount = ownedTroops.Count;
-                        }
-
                         foreach (var hero in new[] { slot.Hero1, slot.Hero2 })
                         {
                             if (hero == 0)
@@ -1130,32 +1121,12 @@ public partial class MainWindow : Window
                             heroOwners[hero] = slotIndex;
                         }
 
-                        var usedTroops = troopUsage.GetValueOrDefault(slot.TroopId) + slot.TroopCount;
-                        troopUsage[slot.TroopId] = usedTroops;
-                        if (rosterKnown && usedTroops > ownedCount)
-                        {
-                            throw new InvalidOperationException(Localizer.Instance.Format("AutoFarmTroopsTaken",
-                                slotIndex + 1,
-                                usedTroops.ToString("N0", CultureInfo.InvariantCulture),
-                                ownedCount.ToString("N0", CultureInfo.InvariantCulture)));
-                        }
-                        if (slot.VehicleId > 0 && !FarmCatalog.IsVehicle(slot.VehicleId) &&
-                            !FarmCatalog.IsSpecialVehicle(slot.VehicleId))
-                            throw new InvalidOperationException($"Vehicle ID {slot.VehicleId} is not a vehicle.");
-                        if (account.SpecialVehiclesKnown && slot.VehicleId > 0 &&
-                            FarmCatalog.IsSpecialVehicle(slot.VehicleId) &&
-                            account.FarmSpecialVehicles.All(vehicle => vehicle.Id != slot.VehicleId))
-                            throw new InvalidOperationException(Localizer.Instance["AutoFarmSpecialVehicleNotOwned"]);
-                        if (account.IsConnected && account.FarmHeroes.Count > 0 &&
+                        if (account.IsConnected && slot.Hero1 > 0 && account.FarmHeroes.Count > 0 &&
                             account.FarmHeroes.All(hero => hero.Id != slot.Hero1))
                             throw new InvalidOperationException($"Hero ID {slot.Hero1} is not in this account's roster.");
                         if (account.IsConnected && slot.Hero2 > 0 && account.FarmHeroes.Count > 0 &&
                             account.FarmHeroes.All(hero => hero.Id != slot.Hero2))
                             throw new InvalidOperationException($"Hero ID {slot.Hero2} is not in this account's roster.");
-                        if (account.IsConnected && slot.VehicleId > 0 && !FarmCatalog.IsSpecialVehicle(slot.VehicleId) &&
-                            account.FarmArmy.Count > 0 &&
-                            account.FarmArmy.All(troop => troop.Id != slot.VehicleId))
-                            throw new InvalidOperationException($"Vehicle ID {slot.VehicleId} is not in this account's army.");
                     }
 
                     if (FarmCatalog.IsLoaded)
@@ -1163,17 +1134,9 @@ public partial class MainWindow : Window
                         var maxLevel = FarmCatalog.MaxNodeLevel(slot.Resource);
                         if (maxLevel > 0)
                             slot.NodeLevel = Math.Clamp(slot.NodeLevel == 0 ? castle : slot.NodeLevel, 1, maxLevel);
-                        if (!autoComposition)
-                        {
-                            if (FarmCatalog.IsVehicle(slot.TroopId))
-                                throw new InvalidOperationException($"Troop ID {slot.TroopId} is a vehicle; choose it in the vehicle field.");
-                            var troopLoad = checked(slot.TroopCount * FarmCatalog.LoadOf(slot.TroopId));
-                            var vehicleLoad = slot.VehicleId == 0 ? 0 : FarmCatalog.LoadOf(slot.VehicleId);
-                            var capacity = FarmCatalog.MarchCapacity(castle);
-                            var requestedLoad = checked(checked(troopLoad + vehicleLoad) * (ulong)slot.TargetPercent) / 100;
-                            if (capacity > 0 && requestedLoad > capacity)
-                                throw new InvalidOperationException($"Slot load exceeds the {capacity:N0} march capacity for Castle level {castle}.");
-                        }
+                        slot.VehicleId = 0;
+                        slot.TroopId = 0;
+                        slot.TroopCount = 0;
                     }
                     configuredSlots++;
                 }
@@ -1199,9 +1162,9 @@ public partial class MainWindow : Window
                         NodeLevel = slot.NodeLevel > 0 ? slot.NodeLevel : castle,
                         Hero1 = slot.Hero1,
                         Hero2 = slot.Hero2,
-                        VehicleId = slot.VehicleId,
-                        TroopId = slot.TroopId,
-                        TroopCount = slot.TroopCount,
+                        VehicleId = 0,
+                        TroopId = 0,
+                        TroopCount = 0,
                         TargetPercent = slot.TargetPercent
                     }).ToList()
                 };
@@ -1686,12 +1649,27 @@ public partial class MainWindow : Window
     {
         try
         {
-            new TelegramControlSettingsWindow { Owner = this }.ShowDialog();
+            var host = EnsureTelegramBotHost();
+            new TelegramControlSettingsWindow(host.Settings, () => host.RestartAsync()) { Owner = this }.ShowDialog();
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
         {
             AddLog($"Could not open Telegram bot settings: {exception.Message}", "error");
         }
+    }
+
+    private EmbeddedTelegramBotHost EnsureTelegramBotHost()
+    {
+        if (_telegramBotHost is not null)
+            return _telegramBotHost;
+
+        var host = new EmbeddedTelegramBotHost(
+            EnsureBridge(),
+            AccountStore.DefaultRegistryPath,
+            TelegramControlSettingsStore.ClientAppDataPath);
+        _telegramBotHost = host;
+        host.RestartAsync().GetAwaiter().GetResult();
+        return host;
     }
 
     private void YouTube_Click(object sender, RoutedEventArgs e) =>

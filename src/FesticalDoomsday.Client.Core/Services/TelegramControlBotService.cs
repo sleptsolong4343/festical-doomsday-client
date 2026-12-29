@@ -3,17 +3,15 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FesticalDoomsday.Client.Models;
-using FesticalDoomsday.Client.Services;
-using FesticalDoomsday.Server.Backend;
-using FesticalDoomsday.Server.Events;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
-namespace FesticalDoomsday.Server.Telegram;
+namespace FesticalDoomsday.Client.Services;
 
 public sealed class TelegramControlBotService : BackgroundService
 {
     private sealed record CallbackAction(long UserId, string Action, string? Group);
-    private sealed record ManagedAccount(string Path, AccountSession Session, AccountConnectionState? State);
+    private sealed record ManagedAccount(string Path, AccountSession Session, bool Connected);
     private sealed class TransferState
     {
         public required string Group { get; init; }
@@ -23,9 +21,8 @@ public sealed class TelegramControlBotService : BackgroundService
     }
 
     private readonly TelegramControlSettingsStore _settings;
-    private readonly ServerSettings _serverSettings;
     private readonly AccountStore _accounts;
-    private readonly BackendHost _backend;
+    private readonly ITelegramControlBackend _backend;
     private readonly EventHub _events;
     private readonly ILogger<TelegramControlBotService> _logger;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(35) };
@@ -36,14 +33,12 @@ public sealed class TelegramControlBotService : BackgroundService
 
     public TelegramControlBotService(
         TelegramControlSettingsStore settings,
-        ServerSettings serverSettings,
         AccountStore accounts,
-        BackendHost backend,
+        ITelegramControlBackend backend,
         EventHub events,
         ILogger<TelegramControlBotService> logger)
     {
         _settings = settings;
-        _serverSettings = serverSettings;
         _accounts = accounts;
         _backend = backend;
         _events = events;
@@ -234,7 +229,7 @@ public sealed class TelegramControlBotService : BackgroundService
         long messageId, string group, CancellationToken cancellationToken)
     {
         var accounts = GetManagedAccounts(group);
-        var online = accounts.Count(account => account.State?.Connected == true);
+        var online = accounts.Count(account => account.Connected);
         var offline = accounts.Count - online;
         var resources = ReadResourceTotals(accounts);
         var groupTitle = group == "*" ? "Все группы" : group;
@@ -243,7 +238,7 @@ public sealed class TelegramControlBotService : BackgroundService
                    $"сталь {resources.WarehouseSteel:N0}, нефть {resources.WarehouseOil:N0}\n" +
                    $"Рюкзак: еда {resources.BagFood:N0}, дерево {resources.BagWood:N0}, " +
                    $"сталь {resources.BagSteel:N0}, нефть {resources.BagOil:N0}";
-        foreach (var account in accounts.Where(account => account.State?.Connected == true))
+        foreach (var account in accounts.Where(account => account.Connected))
             _backend.TrySend(new { action = "bag_items", account = account.Path });
         await SendOrEdit(configuration.BotToken, chatId, messageId, text,
             GroupKeyboard(configuration.BotToken, userId, group), cancellationToken);
@@ -295,10 +290,10 @@ public sealed class TelegramControlBotService : BackgroundService
         var accepted = 0;
         var targets = callback.Action switch
         {
-            "connect" => accounts.Where(account => account.State?.Connected != true).ToList(),
-            "disconnect" => accounts.Where(account => account.State?.Connected == true).ToList(),
+            "connect" => accounts.Where(account => !account.Connected).ToList(),
+            "disconnect" => accounts.Where(account => account.Connected).ToList(),
             "reconnect_on" or "reconnect_off" => accounts,
-            _ => accounts.Where(account => account.State?.Connected == true).ToList()
+            _ => accounts.Where(account => account.Connected).ToList()
         };
         foreach (var account in targets)
         {
@@ -465,7 +460,7 @@ public sealed class TelegramControlBotService : BackgroundService
         if (!_transfers.Remove(userId, out var transfer) || !CanAccessGroup(configuration, userId, transfer.Group))
             return;
         var accounts = GetManagedAccounts(transfer.Group)
-            .Where(account => account.State?.Connected == true)
+            .Where(account => account.Connected)
             .Select(account => account.Path)
             .ToArray();
         if (accounts.Length == 0)
@@ -475,34 +470,23 @@ public sealed class TelegramControlBotService : BackgroundService
             return;
         }
 
-        var request = new
+        var command = new
         {
+            action = "transport_bulk_start",
             accounts,
-            targetId = transfer.TargetId,
-            foodMillions = transfer.Resource is "food" or "all" ? transfer.Millions : 0UL,
-            woodMillions = transfer.Resource is "wood" or "all" ? transfer.Millions : 0UL,
-            steelMillions = transfer.Resource is "steel" or "all" ? transfer.Millions : 0UL,
-            oilMillions = transfer.Resource is "oil" or "all" ? transfer.Millions : 0UL,
-            useBagResources = true
+            target_id = transfer.TargetId,
+            food_millions = transfer.Resource is "food" or "all" ? transfer.Millions : 0UL,
+            wood_millions = transfer.Resource is "wood" or "all" ? transfer.Millions : 0UL,
+            steel_millions = transfer.Resource is "steel" or "all" ? transfer.Millions : 0UL,
+            oil_millions = transfer.Resource is "oil" or "all" ? transfer.Millions : 0UL,
+            use_bag_resources = true
         };
         var subscription = _events.Subscribe();
-        try
-        {
-            using var response = await StartBulkTransport(request, cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                subscription.Dispose();
-                await SendOrEdit(configuration.BotToken, chatId, messageId,
-                    "API не принял массовую отправку; проверьте подключённые аккаунты и настройки сервера.",
-                    MenuKeyboard(configuration.BotToken, userId), cancellationToken);
-                return;
-            }
-        }
-        catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException)
+        if (!_backend.TrySend(command))
         {
             subscription.Dispose();
-            _logger.LogWarning("Telegram bulk transport request failed. {ErrorType}", exception.GetType().Name);
-            await SendOrEdit(configuration.BotToken, chatId, messageId, "Не удалось запустить массовую отправку через API.",
+            await SendOrEdit(configuration.BotToken, chatId, messageId,
+                "Не удалось запустить массовую отправку: локальный BackendService недоступен.",
                 MenuKeyboard(configuration.BotToken, userId), cancellationToken);
             return;
         }
@@ -510,24 +494,6 @@ public sealed class TelegramControlBotService : BackgroundService
             $"Массовая отправка запущена для {accounts.Length} аккаунтов. Сообщу результат по завершении.",
             MenuKeyboard(configuration.BotToken, userId), cancellationToken);
         _ = NotifyBulkCompletion(configuration.BotToken, chatId, transfer.TargetId, subscription, cancellationToken);
-    }
-
-    private async Task<HttpResponseMessage> StartBulkTransport(object request, CancellationToken cancellationToken)
-    {
-        var bindAddress = ServerSettingsStore.ResolveBindAddress(_serverSettings);
-        var localAddress = System.Net.IPAddress.Any.Equals(bindAddress)
-            ? System.Net.IPAddress.Loopback
-            : System.Net.IPAddress.IPv6Any.Equals(bindAddress)
-                ? System.Net.IPAddress.IPv6Loopback
-                : bindAddress;
-        var baseUri = new UriBuilder(Uri.UriSchemeHttp, localAddress.ToString(), _serverSettings.Port).Uri;
-        using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/v1/transport/bulk"))
-        {
-            Content = System.Net.Http.Json.JsonContent.Create(request)
-        };
-        if (_serverSettings.ApiKeyRequired)
-            message.Headers.TryAddWithoutValidation("X-API-Key", _serverSettings.ApiKey);
-        return await _http.SendAsync(message, cancellationToken);
     }
 
     private async Task NotifyBulkCompletion(string token, long chatId, ulong targetId,
@@ -685,7 +651,6 @@ public sealed class TelegramControlBotService : BackgroundService
 
     private List<ManagedAccount> GetManagedAccounts(string group)
     {
-        var status = _backend.GetStatus();
         var result = new List<ManagedAccount>();
         foreach (var path in _accounts.Load())
         {
@@ -697,8 +662,7 @@ public sealed class TelegramControlBotService : BackgroundService
             }
             if (group != "*" && !string.Equals(session.AccountGroup, group, StringComparison.OrdinalIgnoreCase))
                 continue;
-            var state = status.Accounts.FirstOrDefault(pair => PathsEqual(pair.Key, path)).Value;
-            result.Add(new ManagedAccount(path, session, state));
+            result.Add(new ManagedAccount(path, session, _backend.IsConnected(path)));
         }
         return result;
     }

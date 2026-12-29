@@ -4,8 +4,6 @@ using FesticalDoomsday.Client.Backend;
 using FesticalDoomsday.Client.Models;
 using FesticalDoomsday.Client.Services;
 using FesticalDoomsday.Server.Backend;
-using FesticalDoomsday.Server.Events;
-using FesticalDoomsday.Server.Telegram;
 
 namespace FesticalDoomsday.Server.Api;
 

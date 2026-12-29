@@ -39,6 +39,7 @@
        extractor scripts at update time. -->
   <ItemGroup>
     <PackageReference Include="AssetsTools.NET" Version="3.0.6" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" />
   </ItemGroup>
 
   <!-- Il2CppDumper (net6 build, from tools/Il2CppDumper-net6-v6.7.46.zip) ships

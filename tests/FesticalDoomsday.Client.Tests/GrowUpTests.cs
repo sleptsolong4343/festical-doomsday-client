@@ -483,6 +483,40 @@ public class GrowUpTests
     }
 
     [Fact]
+    public void CityGrowthPlanner_SkipsCastleBlockedByServerRejectedPrerequisite()
+    {
+        // The castle level 4 needs the Police Station at level 5, which the server refused (5206).
+        var catalog = new CityGrowthCatalog(
+            1,
+            [
+                new CityBuildingLevelRule(1000, 4, 0, [], [new CityBuildingRequirement(1004, 5)], 2, "city_name1000"),
+                new CityBuildingLevelRule(1004, 5, 0, [], [], 2, "city_name1004"),
+                new CityBuildingLevelRule(1001, 2, 0, [], [], 2, "city_name1001")
+            ],
+            new Dictionary<uint, string>());
+        var snapshot = new CityInfoSnapshot
+        {
+            Buildings =
+            [
+                new CityBuildingInfo(1, 1000, 3, 0, 0),
+                new CityBuildingInfo(2, 1004, 4, 0, 0),
+                new CityBuildingInfo(3, 1001, 1, 0, 0)
+            ],
+            Works = [],
+            CityKnown = true,
+            QueueKnown = true,
+            ErrorCode = 0
+        };
+
+        var recommendation = CityGrowthPlanner.RecommendNext(
+            snapshot, new CityResourceBalances(0, 0, 0, 0), catalog, new HashSet<uint> { 1004 });
+
+        Assert.NotNull(recommendation);
+        Assert.Equal(1001u, recommendation.BuildingId);
+        Assert.Equal("ready", recommendation.Status);
+    }
+
+    [Fact]
     public void CityGrowthPlanner_PreservesSelectedInstanceForRepeatedBuildingTypes()
     {
         var catalog = new CityGrowthCatalog(
