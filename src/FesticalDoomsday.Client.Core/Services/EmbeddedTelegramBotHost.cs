@@ -16,9 +16,16 @@ public sealed class EmbeddedTelegramBotHost : IDisposable
         Settings = new TelegramControlSettingsStore(settingsPath);
         _accounts = new AccountStore(accountRegistryPath);
         _backend = new BackendBridgeTelegramBackend(bridge, _events);
+        Rotation = new GrowUpRotationService(
+            _backend,
+            () => _accounts.Load(),
+            message => Console.WriteLine(message));
     }
 
     public TelegramControlSettingsStore Settings { get; }
+
+    /// <summary>GrowUP rotation shared by the bot and any other controller of this host.</summary>
+    public GrowUpRotationService Rotation { get; }
 
     public async Task RestartAsync(CancellationToken cancellationToken = default)
     {
@@ -34,7 +41,7 @@ public sealed class EmbeddedTelegramBotHost : IDisposable
             }
 
             _service = new TelegramControlBotService(
-                Settings, _accounts, _backend, _events, NullLogger<TelegramControlBotService>.Instance);
+                Settings, _accounts, _backend, _events, Rotation, NullLogger<TelegramControlBotService>.Instance);
             await _service.StartAsync(CancellationToken.None);
         }
         finally
@@ -64,6 +71,7 @@ public sealed class EmbeddedTelegramBotHost : IDisposable
                     _service = null;
                 }
             }
+            Rotation.Dispose();
             _backend.Dispose();
         }
         finally

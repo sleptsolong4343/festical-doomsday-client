@@ -15,13 +15,16 @@ public partial class App : Application
     {
         Dispatcher.UIThread.UnhandledException += (_, eventArgs) =>
         {
-            if (eventArgs.Exception is not InvalidOperationException exception ||
-                !exception.Message.Contains("Invalid Arrange rectangle", StringComparison.OrdinalIgnoreCase))
+            if (eventArgs.Exception is InvalidOperationException exception &&
+                exception.Message.Contains("Invalid Arrange rectangle", StringComparison.OrdinalIgnoreCase))
+            {
+                Program.WriteDiagnostic("Avalonia.Dispatcher.UnhandledException",
+                    $"Handled known layout exception to keep the UI alive: {exception}");
+                eventArgs.Handled = true;
                 return;
+            }
 
-            Program.WriteDiagnostic("Avalonia.Dispatcher.UnhandledException",
-                $"Handled known layout exception to keep the UI alive: {exception}");
-            eventArgs.Handled = true;
+            Program.WriteCrash(eventArgs.Exception, "Avalonia.Dispatcher.UnhandledException");
         };
 
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)

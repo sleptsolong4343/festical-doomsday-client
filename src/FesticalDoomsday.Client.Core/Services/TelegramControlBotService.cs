@@ -26,10 +26,21 @@ public sealed class TelegramControlBotService : BackgroundService
         public ulong Units { get; set; }
         public ulong TargetId { get; set; }
     }
+    private sealed class UploadState
+    {
+        public List<string> Paths { get; } = [];
+        public HashSet<string> AssignedIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public long CounterMessageId { get; set; }
+        public bool AwaitingName { get; set; }
+    }
+    private sealed record PendingDelete(string Group, string Path, string Name);
     private const int MaxDetailAccounts = 40;
     private const int MaxErrorReplyLength = 500;
+    private const int MaxGroupNameLength = 40;
+    private const long MaxUploadBytes = 5 * 1024 * 1024;
     private static readonly TimeSpan BagRefreshWait = TimeSpan.FromMilliseconds(1500);
     private const string FarmResourcePrefix = "farm_res_";
+    private const string DeletePickPrefix = "delete_pick_";
 
     private readonly TelegramControlSettingsStore _settings;
     private readonly AccountStore _accounts;
@@ -39,6 +50,9 @@ public sealed class TelegramControlBotService : BackgroundService
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(35) };
     private readonly ConcurrentDictionary<long, TransferState> _transfers = new();
     private readonly ConcurrentDictionary<long, string> _selectedGroups = new();
+    private readonly ConcurrentDictionary<long, UploadState> _uploads = new();
+    private readonly ConcurrentDictionary<long, PendingDelete> _pendingDeletes = new();
+    private readonly GrowUpRotationService _rotation;
     private long _offset;
 
     public TelegramControlBotService(
@@ -46,12 +60,14 @@ public sealed class TelegramControlBotService : BackgroundService
         AccountStore accounts,
         ITelegramControlBackend backend,
         EventHub events,
+        GrowUpRotationService rotation,
         ILogger<TelegramControlBotService> logger)
     {
         _settings = settings;
         _accounts = accounts;
         _backend = backend;
         _events = events;
+        _rotation = rotation;
         _logger = logger;
     }
 
@@ -125,12 +141,22 @@ public sealed class TelegramControlBotService : BackgroundService
             var chatId = ReadChatId(message);
             if (fromId <= 0 || chatId == 0 || !IsAuthorized(configuration, fromId))
                 return;
+            if (message.TryGetProperty("document", out var document))
+            {
+                await HandleUploadDocument(configuration, fromId, chatId, document, cancellationToken);
+                return;
+            }
             var text = message.TryGetProperty("text", out var textElement) ? textElement.GetString()?.Trim() : null;
             if (string.IsNullOrEmpty(text))
                 return;
             if (text.StartsWith('/'))
             {
                 await OpenMenu(configuration, fromId, chatId, cancellationToken);
+                return;
+            }
+            if (_uploads.TryGetValue(fromId, out var upload) && upload.AwaitingName)
+            {
+                await FinishUploadWithNewGroup(configuration, fromId, chatId, text, cancellationToken);
                 return;
             }
             await HandleTransferInput(configuration, fromId, chatId, text, cancellationToken);
@@ -201,6 +227,15 @@ public sealed class TelegramControlBotService : BackgroundService
             case "groups":
                 await ShowGroups(configuration, callback.UserId, chatId, cancellationToken, messageId);
                 return;
+            case "upload_choose":
+                await ShowUploadGroups(configuration, callback.UserId, chatId, cancellationToken);
+                return;
+            case "upload_new":
+                await BeginNewGroupUpload(configuration, callback.UserId, chatId, cancellationToken);
+                return;
+            case "upload_cancel":
+                await CancelUpload(configuration.BotToken, callback.UserId, chatId, messageId, cancellationToken);
+                return;
         }
 
         if (callback.Group is null || !CanAccessGroup(configuration, callback.UserId, callback.Group))
@@ -226,6 +261,19 @@ public sealed class TelegramControlBotService : BackgroundService
                 await ShowFarmResourceMenu(configuration.BotToken, callback.UserId, chatId, messageId,
                     callback.Group, cancellationToken);
                 return;
+            case "add_accounts":
+                await BeginUpload(configuration, callback.UserId, chatId, cancellationToken);
+                return;
+            case "upload_to":
+                await SaveUploadsToGroup(configuration, callback.UserId, chatId, messageId, callback.Group, cancellationToken);
+                return;
+            case "delete_menu":
+                await ShowDeleteMenu(configuration.BotToken, callback.UserId, chatId, messageId, callback.Group,
+                    cancellationToken);
+                return;
+            case "delete_yes":
+                await ConfirmDelete(configuration, callback.UserId, chatId, messageId, callback.Group, cancellationToken);
+                return;
             case "transfer_resource":
                 await BeginTransfer(configuration.BotToken, callback.UserId, chatId, messageId,
                     callback.Group, cancellationToken);
@@ -247,7 +295,11 @@ public sealed class TelegramControlBotService : BackgroundService
                     "Отправка отменена.", cancellationToken);
                 return;
             default:
-                await RunGroupAction(configuration, callback, chatId, messageId, cancellationToken);
+                if (callback.Action.StartsWith(DeletePickPrefix, StringComparison.Ordinal))
+                    await PickDelete(configuration, callback.UserId, chatId, messageId, callback.Group, callback.Action,
+                        cancellationToken);
+                else
+                    await RunGroupAction(configuration, callback, chatId, messageId, cancellationToken);
                 return;
         }
     }
@@ -292,6 +344,8 @@ public sealed class TelegramControlBotService : BackgroundService
         var connected = accounts.Count(account => account.Connected);
         var farming = plans.Count(plan => plan.Enabled);
         var reconnect = plans.Count(plan => plan.AutoDisconnectNextFarm);
+        var growUp = ReadEnabledStates(accounts, "growup_state");
+        var training = ReadEnabledStates(accounts, "auto_train_state");
         var resources = await ReadFreshResourceTotals(accounts, cancellationToken);
         var summary = new List<string>
         {
@@ -300,6 +354,9 @@ public sealed class TelegramControlBotService : BackgroundService
             $"Подключено: {connected}",
             $"Фармят: {farming}",
             $"Автопереподключение {reconnect}/{accounts.Count}",
+            $"GrowUP ВКЛ: {growUp.Enabled}/{accounts.Count} (известно {growUp.Known})",
+            $"Тренировка ВКЛ: {training.Enabled}/{accounts.Count} (известно {training.Known})",
+            $"Ротация GrowUP: {RotationStatusText()}",
             $"Всего ресурсов (млн; известно по {resources.KnownAccounts}/{accounts.Count}): " +
             $"еда {FormatResourceMillions(Add(resources.WarehouseFood, resources.BagFood))} · " +
             $"дерево {FormatResourceMillions(Add(resources.WarehouseWood, resources.BagWood))} · " +
@@ -370,6 +427,7 @@ public sealed class TelegramControlBotService : BackgroundService
         rows.Add([Button("farm_res_food", group, "Еда"), Button("farm_res_wood", group, "Дерево")]);
         rows.Add([Button("farm_res_steel", group, "Сталь"), Button("farm_res_oil", group, "Нефть")]);
         rows.Add([Button("farm_res_auto", group, "Авто/Все")]);
+        rows.Add([Button("farm_res_random", group, "🎲 Рандом (все разные)")]);
         rows.Add([Button("summary", group, "↩️ Назад")]);
         await SendOrEdit(token, chatId, messageId,
             $"Выберите ресурс фарма для всех аккаунтов группы «{GroupTitle(group)}»:",
@@ -383,6 +441,10 @@ public sealed class TelegramControlBotService : BackgroundService
         rows.Add([Button("resources", group, "💰 Ресурсы"), Button("transfer_resource", group, "📨 Отправить ресурс")]);
         rows.Add([Button("farm_start", group, "▶️ Фарм ВКЛ"), Button("farm_stop", group, "⏸ Фарм ВЫКЛ")]);
         rows.Add([Button("farm_resource_menu", group, "⛏ Выбрать ресурс фарма")]);
+        rows.Add([Button("growup_on", group, "🏗 GrowUP ВКЛ"), Button("growup_off", group, "⏹ GrowUP ВЫКЛ")]);
+        rows.Add([Button("rotation_on", group, "🔁 Ротация GrowUP ВКЛ"), Button("rotation_off", group, "⏹ Ротация ВЫКЛ")]);
+        rows.Add([Button("training_on", group, "⚔️ Тренировка ВКЛ"), Button("training_off", group, "⏹ Тренировка ВЫКЛ")]);
+        rows.Add([Button("add_accounts", group, "➕ Добавить аккаунты"), Button("delete_menu", group, "🗑 Удалить аккаунт")]);
         rows.Add([Button("connect", group, "🔌 Подключить"), Button("disconnect", group, "⏻ Отключить")]);
         rows.Add([Button("reconnect_toggle", group, "🔄 Вкл/выкл автопереподключение")]);
         rows.Add([Button("help_fast", group, "🤝 Помощь: быстро"), Button("help_human", group, "👤 Помощь: человек")]);
@@ -424,6 +486,26 @@ public sealed class TelegramControlBotService : BackgroundService
             action = allEnabled ? "reconnect_off" : "reconnect_on";
         }
 
+        if (action == "rotation_on")
+        {
+            // A null scope means every account, so the "*" group also covers accounts added later.
+            var scope = group == TelegramGroupCatalog.AllAccountsKey
+                ? null
+                : accounts.Select(account => account.Path).ToList();
+            _rotation.Start(scope, GrowUpRotationPlanner.DefaultBatchSize, GrowUpRotationPlanner.DefaultBatchMinutes);
+            await ShowMainMenu(configuration.BotToken, callback.UserId, chatId, messageId, group,
+                $"✅ Ротация GrowUP включена: пачка {_rotation.BatchSize}, {_rotation.Minutes} мин.", cancellationToken);
+            return;
+        }
+        if (action == "rotation_off")
+        {
+            // The rotation is one global service, so turning it off stops the accounts it started in any group.
+            var stopped = _rotation.Stop();
+            await ShowMainMenu(configuration.BotToken, callback.UserId, chatId, messageId, group,
+                $"✅ Ротация GrowUP выключена, GrowUP остановлен на {stopped} аккаунтах.", cancellationToken);
+            return;
+        }
+
         var accepted = 0;
         if (action is "help_fast" or "help_human")
         {
@@ -447,7 +529,8 @@ public sealed class TelegramControlBotService : BackgroundService
             var targets = action switch
             {
                 "connect" => accounts.Where(account => !account.Connected).ToList(),
-                "disconnect" or "farm_start" or "farm_stop" => accounts.Where(account => account.Connected).ToList(),
+                "disconnect" or "farm_start" or "farm_stop" or "growup_on" or "growup_off"
+                    or "training_on" or "training_off" => accounts.Where(account => account.Connected).ToList(),
                 _ => accounts
             };
             var planOnly = action is "reconnect_on" or "reconnect_off" || action.StartsWith(FarmResourcePrefix, StringComparison.Ordinal);
@@ -456,7 +539,7 @@ public sealed class TelegramControlBotService : BackgroundService
                 object? command;
                 try
                 {
-                    command = BuildAccountCommand(account, action);
+                    command = BuildAccountCommand(account, action, accounts.IndexOf(account));
                 }
                 catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -484,18 +567,24 @@ public sealed class TelegramControlBotService : BackgroundService
             "reconnect_off" => $"Автопереподключение выключено для {accepted} аккаунтов.",
             "help_fast" => $"Помощь: быстро применена к {accepted} аккаунтам.",
             "help_human" => $"Помощь: человек применена к {accepted} аккаунтам.",
+            "growup_on" => $"GrowUP запущен для {accepted} подключённых аккаунтов.",
+            "growup_off" => $"GrowUP остановлен для {accepted} подключённых аккаунтов.",
+            "training_on" => $"Авто-тренировка запущена для {accepted} подключённых аккаунтов.",
+            "training_off" => $"Авто-тренировка остановлена для {accepted} подключённых аккаунтов.",
             _ when action.StartsWith(FarmResourcePrefix, StringComparison.Ordinal) =>
                 $"Ресурс фарма «{ResourceLabel(action[FarmResourcePrefix.Length..])}» применён к {accepted} аккаунтам.",
             _ => "Команда обработана."
         };
+        if (action == "growup_off" && _rotation.IsEnabled)
+            notice += " Ротация GrowUP включена и может запустить GrowUP снова.";
         await ShowMainMenu(configuration.BotToken, callback.UserId, chatId, messageId, group, $"✅ {notice}",
             cancellationToken);
     }
 
-    private static object? BuildAccountCommand(ManagedAccount account, string action)
+    private static object? BuildAccountCommand(ManagedAccount account, string action, int accountIndex)
     {
         if (action.StartsWith(FarmResourcePrefix, StringComparison.Ordinal))
-            return BuildFarmPlanCommand(account.Path, action);
+            return BuildFarmPlanCommand(account.Path, action, accountIndex);
         switch (action)
         {
             case "connect":
@@ -507,13 +596,21 @@ public sealed class TelegramControlBotService : BackgroundService
             case "farm_stop":
             case "reconnect_on":
             case "reconnect_off":
-                return BuildFarmPlanCommand(account.Path, action);
+                return BuildFarmPlanCommand(account.Path, action, accountIndex);
+            case "growup_on":
+                return GrowUpRotationService.StartCommand(account.Path);
+            case "growup_off":
+                return GrowUpRotationService.StopCommand(account.Path);
+            case "training_on":
+                return new { action = "training_start", account = account.Path, count = 0 };
+            case "training_off":
+                return new { action = "training_stop", account = account.Path, count = 0 };
             default:
                 return null;
         }
     }
 
-    private static object BuildFarmPlanCommand(string accountPath, string action)
+    private static object BuildFarmPlanCommand(string accountPath, string action, int accountIndex)
     {
         var settings = LoadFarmSettings(accountPath);
         var enable = action == "farm_start";
@@ -522,7 +619,7 @@ public sealed class TelegramControlBotService : BackgroundService
         if (action is "reconnect_on" or "reconnect_off")
             settings.AutoDisconnectNextFarm = action == "reconnect_on";
         if (action.StartsWith(FarmResourcePrefix, StringComparison.Ordinal))
-            ApplyFarmResource(settings, action[FarmResourcePrefix.Length..]);
+            ApplyFarmResource(settings, action[FarmResourcePrefix.Length..], accountIndex);
         var store = new AutoFarmPlanStore(AutoFarmPlanStore.PathFor(AccountStore.DefaultRegistryPath));
         store.Save(AutoFarmPlanStore.KeyFor(accountPath), settings);
         var plan = new JsonObject
@@ -551,6 +648,402 @@ public sealed class TelegramControlBotService : BackgroundService
         };
         return new { action = "farm_plan", account = accountPath, plan };
     }
+
+    /// <summary>Farm start/stop command for one account, used by the headless host.</summary>
+    public static object BuildFarmToggleCommand(string accountPath, bool enable) =>
+        BuildFarmPlanCommand(accountPath, enable ? "farm_start" : "farm_stop", 0);
+
+    private async Task BeginUpload(TelegramControlConfiguration configuration, long userId, long chatId,
+        CancellationToken cancellationToken)
+    {
+        if (_uploads.TryRemove(userId, out var previous))
+            DeleteUnsaved(previous);
+        var upload = new UploadState();
+        // Device ids are seeded from every account so uploaded accounts never share one with the existing ones.
+        foreach (var assigned in AccountStore.CollectAssignedDeviceIds(
+                     GetManagedAccounts(TelegramGroupCatalog.AllAccountsKey).Select(account => account.Session)))
+            upload.AssignedIds.Add(assigned);
+        _uploads[userId] = upload;
+        await UpdateUploadCounter(configuration.BotToken, chatId, upload, cancellationToken);
+    }
+
+    private async Task HandleUploadDocument(TelegramControlConfiguration configuration, long userId, long chatId,
+        JsonElement document, CancellationToken cancellationToken)
+    {
+        var token = configuration.BotToken;
+        if (!_uploads.TryGetValue(userId, out var upload) || upload.AwaitingName)
+        {
+            await SendText(token, chatId,
+                "Чтобы добавить аккаунты, нажмите «➕ Добавить аккаунты» в меню группы и затем отправьте .json файлы.",
+                MenuKeyboard(), cancellationToken);
+            return;
+        }
+
+        var fileName = document.TryGetProperty("file_name", out var nameElement) && nameElement.ValueKind == JsonValueKind.String
+            ? nameElement.GetString() ?? string.Empty
+            : string.Empty;
+        var fileId = document.TryGetProperty("file_id", out var idElement) ? idElement.GetString() : null;
+        var fileSize = document.TryGetProperty("file_size", out var sizeElement) && sizeElement.TryGetInt64(out var size)
+            ? size
+            : 0;
+        if (string.IsNullOrEmpty(fileId) || !fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            await SendText(token, chatId, $"⚠️ Файл «{fileName}» пропущен: нужен .json файл аккаунта.",
+                UploadKeyboard(), cancellationToken);
+            return;
+        }
+        if (fileSize > MaxUploadBytes)
+        {
+            await SendText(token, chatId, $"⚠️ Файл «{fileName}» пропущен: он больше {MaxUploadBytes / (1024 * 1024)} МБ.",
+                UploadKeyboard(), cancellationToken);
+            return;
+        }
+
+        string? stagedPath = null;
+        try
+        {
+            var file = await TelegramPost(token, "getFile", new { file_id = fileId }, cancellationToken);
+            var filePath = file.TryGetProperty("file_path", out var pathElement) ? pathElement.GetString() : null;
+            if (string.IsNullOrEmpty(filePath))
+                throw new InvalidDataException("Telegram did not return a file path.");
+            using var download = await _http.GetAsync(
+                new Uri($"https://api.telegram.org/file/bot{token}/{filePath}"), cancellationToken);
+            if (!download.IsSuccessStatusCode)
+                throw new HttpRequestException($"Telegram file download returned HTTP {(int)download.StatusCode}.");
+            var bytes = await download.Content.ReadAsByteArrayAsync(cancellationToken);
+            if (bytes.Length == 0 || bytes.Length > MaxUploadBytes)
+                throw new InvalidDataException("the file is empty or too large.");
+
+            Directory.CreateDirectory(AccountStore.DefaultAccountsDirectory);
+            var uniqueSuffix = Guid.NewGuid().ToString("N")[..8];
+            stagedPath = Path.Combine(AccountStore.DefaultAccountsDirectory,
+                $"{SafeFileStem(fileName)}_{uniqueSuffix}.json");
+            await File.WriteAllBytesAsync(stagedPath, bytes, cancellationToken);
+            AccountStore.Validate(stagedPath);
+            var deviceId = AccountStore.AssignRandomDeviceId(stagedPath, upload.AssignedIds);
+            upload.AssignedIds.Add(deviceId);
+            // The user may have cancelled while the file was downloading; the staged file must not outlive that.
+            if (!_uploads.TryGetValue(userId, out var current) || !ReferenceEquals(current, upload))
+                throw new InvalidOperationException("the upload was cancelled while the file was downloading.");
+            upload.Paths.Add(stagedPath);
+            stagedPath = null;
+        }
+        catch (Exception exception)
+        {
+            if (stagedPath is not null)
+                DeleteStagedFile(stagedPath);
+            if (cancellationToken.IsCancellationRequested)
+                throw;
+            ReportError($"upload of '{fileName}'", exception);
+            var reason = Redact(exception.Message, token);
+            if (reason.Length > MaxErrorReplyLength)
+                reason = reason[..MaxErrorReplyLength] + "…";
+            await SendText(token, chatId, $"⚠️ Файл «{fileName}» не принят: {reason}", UploadKeyboard(), cancellationToken);
+            return;
+        }
+
+        await UpdateUploadCounter(token, chatId, upload, cancellationToken);
+    }
+
+    private async Task UpdateUploadCounter(string token, long chatId, UploadState upload, CancellationToken cancellationToken)
+    {
+        var text = $"📥 Принято файлов: {upload.Paths.Count}.\n" +
+                   "Отправляйте .json файлы аккаунтов пачкой, затем нажмите «✅ Выбрать группу».";
+        try
+        {
+            if (upload.CounterMessageId == 0)
+            {
+                var sent = await TelegramPost(token, "sendMessage",
+                    new { chat_id = chatId, text, reply_markup = UploadKeyboard() }, cancellationToken);
+                upload.CounterMessageId = sent.GetProperty("message_id").GetInt64();
+            }
+            else
+            {
+                await SendOrEdit(token, chatId, upload.CounterMessageId, text, UploadKeyboard(), cancellationToken);
+            }
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            ReportError("upload counter", exception);
+        }
+    }
+
+    private async Task ShowUploadGroups(TelegramControlConfiguration configuration, long userId, long chatId,
+        CancellationToken cancellationToken)
+    {
+        var token = configuration.BotToken;
+        if (!_uploads.TryGetValue(userId, out var upload) || upload.Paths.Count == 0)
+        {
+            await SendText(token, chatId, "Сначала отправьте хотя бы один .json файл аккаунта.", UploadKeyboard(), cancellationToken);
+            return;
+        }
+        upload.AwaitingName = false;
+
+        var rows = new List<object[]>();
+        foreach (var group in AvailableGroups(configuration, userId))
+            rows.Add([Button("upload_to", group, GroupTitle(group))]);
+        if (IsSuperAdmin(configuration, userId))
+            rows.Add([Button("upload_new", null, "➕ Новая группа")]);
+        rows.Add([Button("upload_cancel", null, "✖ Отмена")]);
+        var text = rows.Count == 1
+            ? "У вас нет групп, в которые можно добавить аккаунты. Попросите главного администратора назначить группу."
+            : $"Выберите группу для {upload.Paths.Count} аккаунтов:";
+        await SendText(token, chatId, text, new { inline_keyboard = rows }, cancellationToken);
+    }
+
+    private async Task BeginNewGroupUpload(TelegramControlConfiguration configuration, long userId, long chatId,
+        CancellationToken cancellationToken)
+    {
+        var token = configuration.BotToken;
+        if (!IsSuperAdmin(configuration, userId) || !_uploads.TryGetValue(userId, out var upload) || upload.Paths.Count == 0)
+        {
+            await SendText(token, chatId,
+                "Создавать новые группы может только главный администратор, и только после загрузки файлов.",
+                MenuKeyboard(), cancellationToken);
+            return;
+        }
+        upload.AwaitingName = true;
+        await SendText(token, chatId,
+            $"Введите название новой группы (до {MaxGroupNameLength} символов) одним сообщением:",
+            CancelUploadKeyboard(), cancellationToken);
+    }
+
+    private async Task FinishUploadWithNewGroup(TelegramControlConfiguration configuration, long userId, long chatId,
+        string text, CancellationToken cancellationToken)
+    {
+        var token = configuration.BotToken;
+        if (!_uploads.TryGetValue(userId, out var upload) || !upload.AwaitingName)
+            return;
+        if (!IsSuperAdmin(configuration, userId))
+        {
+            upload.AwaitingName = false;
+            await SendText(token, chatId, "Создавать новые группы может только главный администратор.",
+                UploadKeyboard(), cancellationToken);
+            return;
+        }
+
+        var name = text.Trim();
+        if (name.Length == 0 || name.Length > MaxGroupNameLength || name == TelegramGroupCatalog.AllAccountsKey)
+        {
+            await SendText(token, chatId,
+                $"⚠️ Название группы должно быть от 1 до {MaxGroupNameLength} символов и не равно «*». Введите другое название:",
+                CancelUploadKeyboard(), cancellationToken);
+            return;
+        }
+        var exists = AvailableGroups(configuration, userId)
+                         .Any(group => string.Equals(group, name, StringComparison.OrdinalIgnoreCase)) ||
+                     configuration.GroupManagerIds.Keys
+                         .Any(group => string.Equals(group, name, StringComparison.OrdinalIgnoreCase));
+        if (exists)
+        {
+            await SendText(token, chatId, $"⚠️ Группа «{name}» уже есть. Введите другое название:",
+                CancelUploadKeyboard(), cancellationToken);
+            return;
+        }
+
+        upload.AwaitingName = false;
+        _uploads.TryRemove(userId, out _);
+        CommitUploads(name, upload.Paths);
+        await ShowMainMenu(token, userId, chatId, 0, name,
+            $"✅ Группа «{name}» создана, добавлено аккаунтов: {upload.Paths.Count}.", cancellationToken);
+    }
+
+    private async Task SaveUploadsToGroup(TelegramControlConfiguration configuration, long userId, long chatId,
+        long messageId, string group, CancellationToken cancellationToken)
+    {
+        var token = configuration.BotToken;
+        if (group == TelegramGroupCatalog.AllAccountsKey)
+        {
+            await ShowMainMenu(token, userId, chatId, messageId, group,
+                "⚠️ Выберите конкретную группу для добавления аккаунтов.", cancellationToken);
+            return;
+        }
+        if (!_uploads.TryRemove(userId, out var upload) || upload.Paths.Count == 0)
+        {
+            await ShowMainMenu(token, userId, chatId, messageId, group,
+                "⚠️ Нет принятых файлов для добавления.", cancellationToken);
+            return;
+        }
+        CommitUploads(group, upload.Paths);
+        await ShowMainMenu(token, userId, chatId, messageId, group,
+            $"✅ Добавлено аккаунтов: {upload.Paths.Count} в группу «{GroupTitle(group)}».", cancellationToken);
+    }
+
+    private void CommitUploads(string group, IReadOnlyList<string> paths)
+    {
+        foreach (var path in paths)
+        {
+            // Writes account_group into the capture file so the desktop client sees the same group after restart.
+            new AccountSession(path) { AccountGroup = group }.PersistAccountGroup();
+        }
+        _accounts.SavePaths(_accounts.Load().Concat(paths).Distinct(PathComparer()));
+    }
+
+    private async Task CancelUpload(string token, long userId, long chatId, long messageId, CancellationToken cancellationToken)
+    {
+        if (_uploads.TryRemove(userId, out var upload))
+            DeleteUnsaved(upload);
+        await SendOrEdit(token, chatId, messageId, "Добавление аккаунтов отменено, файлы не сохранены.",
+            MenuKeyboard(), cancellationToken);
+    }
+
+    private void DeleteUnsaved(UploadState upload)
+    {
+        foreach (var path in upload.Paths)
+            DeleteStagedFile(path);
+        upload.Paths.Clear();
+    }
+
+    private void DeleteStagedFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            ReportError($"removing account file '{Path.GetFileName(path)}'", exception);
+        }
+    }
+
+    private async Task ShowDeleteMenu(string token, long userId, long chatId, long messageId, string group,
+        CancellationToken cancellationToken)
+    {
+        var accounts = GetManagedAccounts(group);
+        if (accounts.Count == 0)
+        {
+            await ShowMainMenu(token, userId, chatId, messageId, group, "⚠️ В группе нет аккаунтов для удаления.",
+                cancellationToken);
+            return;
+        }
+        var rows = new List<object[]>();
+        var shown = Math.Min(accounts.Count, MaxDetailAccounts);
+        for (var index = 0; index < shown; index++)
+            rows.Add([Button($"{DeletePickPrefix}{index}", group, DisplayName(accounts[index]))]);
+        rows.Add([Button("back", group, "Назад")]);
+        var text = shown < accounts.Count
+            ? $"Выберите аккаунт для удаления (показаны первые {shown} из {accounts.Count}):"
+            : "Выберите аккаунт для удаления из группы:";
+        await SendOrEdit(token, chatId, messageId, text, new { inline_keyboard = rows }, cancellationToken);
+    }
+
+    private async Task PickDelete(TelegramControlConfiguration configuration, long userId, long chatId, long messageId,
+        string group, string action, CancellationToken cancellationToken)
+    {
+        var token = configuration.BotToken;
+        var accounts = GetManagedAccounts(group);
+        var parsed = int.TryParse(action[DeletePickPrefix.Length..], NumberStyles.None, CultureInfo.InvariantCulture, out var index);
+        if (!parsed || index < 0 || index >= Math.Min(accounts.Count, MaxDetailAccounts))
+        {
+            await ShowMainMenu(token, userId, chatId, messageId, group,
+                "⚠️ Аккаунт не найден. Откройте список удаления заново.", cancellationToken);
+            return;
+        }
+
+        var account = accounts[index];
+        var name = DisplayName(account);
+        _pendingDeletes[userId] = new PendingDelete(group, account.Path, name);
+        var keyboard = new
+        {
+            inline_keyboard = new[]
+            {
+                new[] { Button("delete_yes", group, "🗑 Да, удалить"), Button("back", group, "Отмена") }
+            }
+        };
+        await SendOrEdit(token, chatId, messageId,
+            $"Удалить аккаунт «{name}» из группы «{GroupTitle(group)}»?\n" +
+            "Файл аккаунта останется на диске, клиент перестанет его учитывать.",
+            keyboard, cancellationToken);
+    }
+
+    private async Task ConfirmDelete(TelegramControlConfiguration configuration, long userId, long chatId, long messageId,
+        string group, CancellationToken cancellationToken)
+    {
+        var token = configuration.BotToken;
+        if (!_pendingDeletes.TryRemove(userId, out var pending) || pending.Group != group)
+        {
+            await ShowMainMenu(token, userId, chatId, messageId, group,
+                "⚠️ Удаление устарело. Выберите аккаунт заново.", cancellationToken);
+            return;
+        }
+
+        // Disconnect first so the game session of a removed account does not keep running.
+        if (_backend.IsConnected(pending.Path))
+            _backend.TrySend(new { action = "disconnect", account = pending.Path });
+        _accounts.SavePaths(_accounts.Load().Where(path => !PathsEqual(path, pending.Path)).ToList());
+        await ShowMainMenu(token, userId, chatId, messageId, group,
+            $"✅ Аккаунт «{pending.Name}» удалён из клиента.", cancellationToken);
+    }
+
+    private (int Enabled, int Known) ReadEnabledStates(IReadOnlyList<ManagedAccount> accounts, string eventType)
+    {
+        var names = accounts.Select(account => account.Path).ToHashSet(PathComparer());
+        var latest = new Dictionary<string, bool>(PathComparer());
+        foreach (var line in _events.GetRecent(EventHub.MaxRecentEvents))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(line);
+                var root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Object ||
+                    !root.TryGetProperty("type", out var typeElement) || typeElement.ValueKind != JsonValueKind.String ||
+                    typeElement.GetString() != eventType ||
+                    !root.TryGetProperty("account", out var accountElement) || accountElement.ValueKind != JsonValueKind.String ||
+                    !root.TryGetProperty("enabled", out var enabledElement) ||
+                    enabledElement.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    continue;
+                var accountPath = accountElement.GetString() ?? string.Empty;
+                if (names.Contains(accountPath))
+                    latest[accountPath] = enabledElement.GetBoolean();
+            }
+            catch (JsonException)
+            {
+                // A malformed event line must not hide the rest of the status.
+            }
+        }
+        return (latest.Values.Count(value => value), latest.Count);
+    }
+
+    private string RotationStatusText() => _rotation.IsEnabled
+        ? $"ВКЛ (пачка {_rotation.BatchSize}, {_rotation.Minutes} мин)"
+        : "ВЫКЛ";
+
+    private static object UploadKeyboard() => new
+    {
+        inline_keyboard = new[]
+        {
+            new[] { Button("upload_choose", null, "✅ Выбрать группу") },
+            new[] { Button("upload_cancel", null, "✖ Отмена") }
+        }
+    };
+
+    private static object CancelUploadKeyboard() => new
+    {
+        inline_keyboard = new[]
+        {
+            new[] { Button("upload_cancel", null, "✖ Отмена") }
+        }
+    };
+
+    private static string SafeFileStem(string fileName)
+    {
+        const int maxStemLength = 40;
+        var stem = Path.GetFileNameWithoutExtension(fileName) ?? string.Empty;
+        var safe = new string(stem
+            .Select(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_' ? ch : '_')
+            .Take(maxStemLength)
+            .ToArray());
+        return safe.Length == 0 ? "account" : safe;
+    }
+
+    private static string DisplayName(ManagedAccount account)
+    {
+        var name = account.Session.Name;
+        return string.IsNullOrWhiteSpace(name) ? Path.GetFileName(account.Path) : name;
+    }
+
+    private static string Redact(string text, string token) => text.Replace(token, "***", StringComparison.Ordinal);
 
     private async Task BeginTransfer(string token, long userId, long chatId, long messageId,
         string group, CancellationToken cancellationToken)
@@ -833,7 +1326,7 @@ public sealed class TelegramControlBotService : BackgroundService
         }
     }
 
-    private async Task TelegramPost(string token, string method, object payload, CancellationToken cancellationToken)
+    private async Task<JsonElement> TelegramPost(string token, string method, object payload, CancellationToken cancellationToken)
     {
         using var response = await _http.PostAsJsonAsync(BotUri(token, method), payload, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -842,6 +1335,7 @@ public sealed class TelegramControlBotService : BackgroundService
         using var document = JsonDocument.Parse(body);
         if (!document.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
             throw new HttpRequestException($"Telegram {method} returned an unsuccessful response: {body}");
+        return document.RootElement.TryGetProperty("result", out var result) ? result.Clone() : document.RootElement.Clone();
     }
 
     private static Uri BotUri(string token, string method) =>
@@ -991,6 +1485,7 @@ public sealed class TelegramControlBotService : BackgroundService
         "oil" => "нефть",
         "all" => "все ресурсы",
         "auto" => "авто/все",
+        "random" => "рандом",
         _ => resource
     };
 
@@ -1002,8 +1497,15 @@ public sealed class TelegramControlBotService : BackgroundService
         return settings;
     }
 
-    private static void ApplyFarmResource(AutoFarmSettings settings, string resource)
+    private static void ApplyFarmResource(AutoFarmSettings settings, string resource, int accountIndex)
     {
+        if (resource == "random")
+        {
+            if (!settings.ApplyFarmResourceMode("random", accountIndex))
+                throw new InvalidOperationException("AutoFarmSettings rejected the random farm resource mode.");
+            return;
+        }
+
         // "auto" rotates food/wood/steel/oil across slots so one account gathers every resource type.
         for (var index = 0; index < settings.Slots.Count; index++)
         {

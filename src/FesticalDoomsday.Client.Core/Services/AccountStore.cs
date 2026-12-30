@@ -116,7 +116,11 @@ public sealed class AccountStore
     }
 
     /// <summary>Stores the account files the window currently shows.</summary>
-    public void Save(IEnumerable<AccountSession> accounts)
+    public void Save(IEnumerable<AccountSession> accounts) =>
+        SavePaths(accounts.Select(account => account.CapturePath));
+
+    /// <summary>Stores capture paths directly, without opening the sessions.</summary>
+    public void SavePaths(IEnumerable<string> capturePaths)
     {
         if (_registryUnreadable)
         {
@@ -135,7 +139,7 @@ public sealed class AccountStore
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
         var json = JsonSerializer.Serialize(
-            new AccountRegistry { CaptureFiles = accounts.Select(account => account.CapturePath).ToList() },
+            new AccountRegistry { CaptureFiles = capturePaths.ToList() },
             WriteOptions);
         WriteTextAtomic(_registryPath, json);
     }

@@ -1667,7 +1667,8 @@ public sealed class BackendService : IDisposable
         private readonly HashSet<uint> _growUpRejectedBuildingTypes = new();
         private readonly Dictionary<uint, double> _growUpRejectedUntil = new();
         private readonly HashSet<uint> _growUpPlacementCheckTypes = new();
-        private readonly HashSet<uint> _growUpFurnitureAttemptedBuildingTypes = new();
+        private const int GrowUpFurnitureRoundsPerBuildingLimit = 5;
+        private readonly Dictionary<uint, int> _growUpFurnitureRoundsByType = new();
         private uint? _growUpFurniturePendingBuildingType;
         private double _growUpFurniturePendingSentAt;
         private PendingCityUpgrade? _growUpSent;
@@ -1687,6 +1688,8 @@ public sealed class BackendService : IDisposable
         private bool _growUpHeroesEnabled;
         private bool _growUpUseBagResources;
         private const int HeroNotOwnedErrorCode = 5602;
+        // Hero has reached the level cap for its current rank (not a transient failure).
+        private const int HeroLevelCapErrorCode = 5638;
         private (uint Type, int X, int Y)? _growUpSentCreate;
         private int _growUpCreateFailures;
         private readonly HashSet<(uint BuildingType, int X, int Y)> _growUpRejectedCoords = new();
@@ -1784,6 +1787,8 @@ public sealed class BackendService : IDisposable
         private double _growUpHeroNextAt;
         private readonly Dictionary<ulong, int> _growUpHeroFailures = new();
         private readonly HashSet<ulong> _growUpHeroNotOwned = new();
+        // hero id -> star (rank) at which the server reported the level cap; cleared on rank-up or session reset.
+        private readonly Dictionary<ulong, ulong> _growUpHeroLevelCapped = new();
         private readonly Dictionary<uint, int> _manualHeroExpUsesPending = new();
         private PendingHeroExpUse? _growUpHeroPending;
         private bool _growUpHeroStateUnknown;
@@ -3092,6 +3097,7 @@ public sealed class BackendService : IDisposable
             int failures = 0;
             var shouldPause = false;
             var heroNotOwned = false;
+            var levelCapped = false;
             var completed = false;
             var shouldDebitBag = false;
             lock (_growUpLock)
@@ -3108,6 +3114,12 @@ public sealed class BackendService : IDisposable
                         _growUpHeroNotOwned.Add(pending.HeroId);
                         _growUpHeroFailures.Remove(pending.HeroId);
                         heroNotOwned = true;
+                    }
+                    else if (result.ErrorCode == HeroLevelCapErrorCode)
+                    {
+                        // Not a transient refusal: the hero cannot take more EXP at this rank.
+                        _growUpHeroFailures.Remove(pending.HeroId);
+                        levelCapped = true;
                     }
                     else
                     {
@@ -3140,6 +3152,19 @@ public sealed class BackendService : IDisposable
 
             if (!result.Success)
             {
+                if (levelCapped)
+                {
+                    ulong cappedStar;
+                    lock (_bountyLock)
+                        cappedStar = _heroes.FirstOrDefault(hero => hero.Id == pending.HeroId)?.Star ?? 0;
+                    lock (_growUpLock)
+                        _growUpHeroLevelCapped[pending.HeroId] = cappedStar;
+                    Log($"{GrowUpHeroName(pending.HeroId)} reached the level cap for its rank (error {result.ErrorCode}); " +
+                        "GrowUP skips it until it ranks up.", "info");
+                    ScheduleGrowUpHero(1);
+                    return;
+                }
+
                 var heroName = GrowUpHeroName(pending.HeroId);
                 if (heroNotOwned)
                 {
@@ -7145,7 +7170,7 @@ public sealed class BackendService : IDisposable
                     _growUpRejectedBuildingTypes.Clear();
                     _growUpRejectedUntil.Clear();
                     _growUpPlacementCheckTypes.Clear();
-                    _growUpFurnitureAttemptedBuildingTypes.Clear();
+                    _growUpFurnitureRoundsByType.Clear();
                     _growUpFurniturePendingBuildingType = null;
                     _growUpFurniturePendingSentAt = 0;
                     _growUpSent = null;
@@ -7159,6 +7184,7 @@ public sealed class BackendService : IDisposable
                     _growUpHeroNextAt = 0;
                     _growUpHeroFailures.Clear();
                     _growUpHeroNotOwned.Clear();
+                    _growUpHeroLevelCapped.Clear();
                     _growUpHeroPending = null;
                     _growUpResourceOperation = null;
                     _growUpDeniedResourceActionKey = null;
@@ -8467,6 +8493,8 @@ public sealed class BackendService : IDisposable
                     ? $" (building instance {confirmed.BuildingInstanceId}, reply id {reply.BuildingId})"
                     : $" (reply id {reply.BuildingId})";
                 Log($"The server accepted the upgrade for {GrowUpBuildingName(acceptedType)}{acceptedDetails}.");
+                lock (_growUpLock)
+                    _growUpFurnitureRoundsByType.Remove(acceptedType);
                 if (!RequestCityInfo(force: true))
                 {
                     ScheduleGrowUp(10);
@@ -8505,13 +8533,16 @@ public sealed class BackendService : IDisposable
                 }
 
                 bool tryFurnitureUpgrade;
+                int furnitureRound;
                 lock (_growUpLock)
                 {
+                    furnitureRound = _growUpFurnitureRoundsByType.GetValueOrDefault(refusedType) + 1;
                     tryFurnitureUpgrade = refusedType != 0 && furnitureBuildingId != 0 &&
                         _growUpFurniturePendingBuildingType is null &&
-                        _growUpFurnitureAttemptedBuildingTypes.Add(refusedType);
+                        furnitureRound <= GrowUpFurnitureRoundsPerBuildingLimit;
                     if (tryFurnitureUpgrade)
                     {
+                        _growUpFurnitureRoundsByType[refusedType] = furnitureRound;
                         _growUpFurniturePendingBuildingType = refusedType;
                         _growUpFurniturePendingSentAt = Monotonic.Now;
                     }
@@ -8528,7 +8559,7 @@ public sealed class BackendService : IDisposable
                     {
                         furnitureGame.Send(Protocol.BuildNewbieKsTownFullUpgradeFurnitureRequest(
                             furnitureBuildingId, Array.Empty<ulong>()));
-                        Log($"GrowUP received error 5202 for {GrowUpBuildingName(refusedType)}{requestDetails}; sent one full interior-furniture upgrade request for building instance {furnitureBuildingId} (type {refusedType}) before retrying.", "warn");
+                        Log($"GrowUP received error 5202 for {GrowUpBuildingName(refusedType)}{requestDetails}; sent full interior-furniture upgrade round {furnitureRound} of {GrowUpFurnitureRoundsPerBuildingLimit} for building instance {furnitureBuildingId} (type {refusedType}) before retrying.", "warn");
                         EmitGrowUpState(true, "upgrading_furniture",
                             $"Upgrading interior furniture for {GrowUpBuildingName(refusedType)} after server error 5202.",
                             refusedType, buildingName: GrowUpBuildingName(refusedType));
@@ -8548,7 +8579,7 @@ public sealed class BackendService : IDisposable
                 }
                 else
                 {
-                    Log($"GrowUP received error 5202 for {GrowUpBuildingName(refusedType)}{requestDetails}; its one furniture-upgrade attempt is unavailable or already used, so the building is temporarily skipped.", "warn");
+                    Log($"GrowUP received error 5202 for {GrowUpBuildingName(refusedType)}{requestDetails}; all {GrowUpFurnitureRoundsPerBuildingLimit} furniture-upgrade rounds are used or unavailable, so the building is temporarily skipped.", "warn");
                     ScheduleGrowUp(1);
                 }
                 return;
@@ -9464,7 +9495,18 @@ public sealed class BackendService : IDisposable
             }
             HashSet<ulong> serverRejectedHeroes;
             lock (_growUpLock)
+            {
                 serverRejectedHeroes = new HashSet<ulong>(_growUpHeroNotOwned);
+                foreach (var rosterHero in roster)
+                {
+                    if (!_growUpHeroLevelCapped.TryGetValue(rosterHero.Id, out var cappedStar))
+                        continue;
+                    if (rosterHero.Star == cappedStar)
+                        serverRejectedHeroes.Add(rosterHero.Id);
+                    else
+                        _growUpHeroLevelCapped.Remove(rosterHero.Id);
+                }
+            }
             if (!rosterKnown || roster.Length == 0)
             {
                 ScheduleGrowUpHero(15);
@@ -12980,6 +13022,7 @@ public sealed class BackendService : IDisposable
 
                 target = null;
                 var excludedNodeIds = _farmTargets.TargetedIds.ToHashSet();
+                excludedNodeIds.UnionWith(FarmNodeClaims.ClaimedByOthers(_farmTargets, now));
                 if (_farmMapSearchPending.TryGetValue((slot.Resource, slot.NodeLevel), out var pendingSearch))
                 {
                     if (pendingSearch.Phase == FarmMapSearchReplied && pendingSearch.SlotIndex == slot.Index)
@@ -12992,6 +13035,7 @@ public sealed class BackendService : IDisposable
                             !cachedCandidate.IsOccupied &&
                             cachedCandidate.RemainingResource != 0 &&
                             !excludedNodeIds.Contains(cachedCandidate.EntityId) &&
+                            !FarmNodeClaims.IsClaimedByOthers(_farmTargets, cachedCandidate, now) &&
                             NodeMatches(cachedCandidate, slot))
                         {
                             target = cachedCandidate;
@@ -13012,7 +13056,8 @@ public sealed class BackendService : IDisposable
                         castleY,
                         excludedNodeIds,
                         node => now - node.LastSeenUtc <= _farmNodes.NodeTtl &&
-                                now - node.OccupancyLastSeenUtc <= _farmNodes.NodeTtl);
+                                now - node.OccupancyLastSeenUtc <= _farmNodes.NodeTtl &&
+                                !FarmNodeClaims.IsClaimedByOthers(_farmTargets, node, now));
                 }
             }
 
@@ -13413,6 +13458,9 @@ public sealed class BackendService : IDisposable
                 lock (_farmLock)
                 {
                     if (_farmTargets.Contains(slot.Index))
+                        return;
+                    // Atomic cross-account reservation: another account may have claimed this node since the search.
+                    if (!FarmNodeClaims.TryClaim(_farmTargets, target, DateTime.UtcNow))
                         return;
                     farmTarget = _farmTargets.Begin(slot.Index, target.EntityId, dispatchedSlot, target, DateTime.UtcNow);
                 }

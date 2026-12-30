@@ -187,6 +187,13 @@ public static class CityGrowthPlanner
 {
     public const uint CastleBuildingType = 1000;
 
+    // Lookout Tower level 2+ needs item 40170, which only becomes available
+    // from Headquarters level 16; below that the tower is skipped.
+    public const uint LookoutTowerBuildingType = 1013;
+    public const uint LookoutTowerItemType = 2;
+    public const uint LookoutTowerItemId = 40170;
+    public const uint LookoutTowerMinCastleLevel = 16;
+
     public static bool IsComplete(CityInfoSnapshot city, CityGrowthCatalog catalog)
     {
         if (city.ErrorCode != 0 || !city.CityKnown || !city.QueueKnown ||
@@ -249,6 +256,9 @@ public static class CityGrowthPlanner
         CityGrowthRecommendation? firstBlocked = null;
         foreach (var target in targets)
         {
+            if (IsLookoutTowerSkipped(target.Type, target.Level + 1, buildings, catalog))
+                continue;
+
             var candidate = Resolve(target.Type, target.Level + 1, target.Type, target.Level + 1,
                 buildings, activeTypes, resources, catalog, temporarilyRejectedBuildingTypes,
                 new HashSet<(uint, uint)>());
@@ -265,6 +275,23 @@ public static class CityGrowthPlanner
         }
 
         return firstBlocked;
+    }
+
+    private static bool IsLookoutTowerSkipped(
+        uint buildingId,
+        uint nextLevel,
+        IReadOnlyDictionary<uint, CityBuildingInfo> buildings,
+        CityGrowthCatalog catalog)
+    {
+        if (buildingId != LookoutTowerBuildingType)
+            return false;
+        var castleLevel = buildings.TryGetValue(CastleBuildingType, out var castle) ? castle.Level : 0;
+        if (castleLevel >= LookoutTowerMinCastleLevel)
+            return false;
+        var rule = catalog.Find(buildingId, nextLevel);
+        return rule is not null &&
+               rule.Resources.Any(requirement =>
+                   requirement.Type == LookoutTowerItemType && requirement.Id == LookoutTowerItemId);
     }
 
     private static CityGrowthRecommendation? Resolve(

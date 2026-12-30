@@ -13,6 +13,7 @@ using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using FesticalDoomsday.Client.Backend;
 using FesticalDoomsday.Client.Models;
 using FesticalDoomsday.Client.Services;
@@ -182,11 +183,18 @@ public partial class MainWindow : Window
         _memoryTimer.Tick += (_, _) => UpdateMemoryUsage();
         UpdateMemoryUsage();
         _memoryTimer.Start();
-        _growUpRotationTimer.Tick += (_, _) => AdvanceGrowUpRotation();
+        _growUpRotationTimer.Tick += (_, _) => RunGrowUpRotationSafely(AdvanceGrowUpRotation);
         Closed += (_, _) =>
         {
             _windowClosed = true;
-            StopGrowUpRotation(announce: false);
+            try
+            {
+                StopGrowUpRotation(announce: false);
+            }
+            catch (Exception ex)
+            {
+                ReportGrowUpRotationError(ex);
+            }
             try
             {
                 _logFile?.Dispose();
@@ -2051,6 +2059,40 @@ public partial class MainWindow : Window
         UpdateControls();
     }
 
+    private void FarmResourceModeCombo_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        try
+        {
+            if (FarmResourceModeCombo.SelectedItem is not ComboBoxItem { Tag: string mode })
+                return;
+
+            // Index in the group decides the "random" rotation, so each account gets a different mix.
+            var targets = GetSelectedOrAllAccounts().ToList();
+            var applied = new List<string>();
+            for (var index = 0; index < targets.Count; index++)
+            {
+                var account = targets[index];
+                if (!account.AutoFarm.ApplyFarmResourceMode(mode, index))
+                    return;
+                HandleAutoFarmPlanSaved(account, new AutoFarmPlanSavedEventArgs());
+                applied.Add(account.DisplayName);
+            }
+
+            if (applied.Count == 0)
+                return;
+
+            var modeKey = "FarmResource" + char.ToUpperInvariant(mode[0]) + mode[1..];
+            var message = Localizer.Instance.Format("TextFarmResourceApplied", Localizer.Instance[modeKey],
+                string.Join(", ", applied));
+            SetStatus(message);
+            AddLog(message);
+        }
+        catch (Exception exception)
+        {
+            AddLog($"Farm resource: {exception.Message}", "error");
+        }
+    }
+
     private void GrowUpGroup_Click(object? sender, RoutedEventArgs e)
     {
         var targets = GetConnectedGroupTargets();
@@ -2081,12 +2123,44 @@ public partial class MainWindow : Window
 
     private void GrowUpRotation_Click(object? sender, RoutedEventArgs e)
     {
-        if (_growUpRotationEnabled)
-            StopGrowUpRotation(announce: true);
-        else
-            StartGrowUpRotation();
+        RunGrowUpRotationSafely(() =>
+        {
+            if (_growUpRotationEnabled)
+                StopGrowUpRotation(announce: true);
+            else
+                StartGrowUpRotation();
 
-        UpdateControls();
+            UpdateControls();
+        });
+    }
+
+    /// <summary>Runs a rotation step on the UI thread; exceptions are logged, never rethrown.</summary>
+    private void RunGrowUpRotationSafely(Action action)
+    {
+        _ = Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                ReportGrowUpRotationError(ex);
+            }
+        });
+    }
+
+    private void ReportGrowUpRotationError(Exception ex)
+    {
+        AddLog($"GrowUP rotation error: {ex.GetType().Name}: {ex.Message}", "error");
+        GrowUpRotationButton.Content = Localizer.Instance[
+            _growUpRotationEnabled ? "GrowUpRotationOn" : "GrowUpRotationStart"];
+        if (_growUpRotationEnabled && !_growUpRotationTimer.IsEnabled)
+        {
+            // Keep the rotation alive after a failed step: retry in a minute.
+            _growUpRotationTimer.Interval = TimeSpan.FromMinutes(1);
+            _growUpRotationTimer.Start();
+        }
     }
 
     private void StartGrowUpRotation()
@@ -2099,7 +2173,7 @@ public partial class MainWindow : Window
         GrowUpRotationMinutesBox.Text = minutes.ToString(CultureInfo.InvariantCulture);
 
         var selected = GetSelectedAccounts();
-        _growUpRotationScope = selected.Count > 0 ? selected.ToArray() : null;
+        _growUpRotationScope = selected.Count > 0 ? selected.ToList() : null;
         _growUpRotationBatchSize = batchSize;
         _growUpRotationMinutes = minutes;
         _growUpRotationCursor = 0;
@@ -2128,7 +2202,7 @@ public partial class MainWindow : Window
         var batch = GrowUpRotationPlanner.NextBatch(queue, _growUpRotationCursor, _growUpRotationBatchSize, out var nextCursor);
         _growUpRotationCursor = nextCursor;
 
-        foreach (var account in _growUpRotationActive.ToArray())
+        foreach (var account in _growUpRotationActive.ToList())
         {
             if (batch.Contains(account))
                 continue;
@@ -2174,7 +2248,7 @@ public partial class MainWindow : Window
         _growUpRotationCursor = 0;
 
         var stopped = 0;
-        foreach (var account in _growUpRotationActive.ToArray())
+        foreach (var account in _growUpRotationActive.ToList())
         {
             if (account.IsConnected && TrySendGrowUpStop(account))
                 stopped++;
@@ -2193,9 +2267,9 @@ public partial class MainWindow : Window
     {
         var scope = _growUpRotationScope;
         if (scope is null)
-            return _accounts.Where(account => account.IsConnected).ToArray();
+            return _accounts.Where(account => account.IsConnected).ToList();
 
-        return _accounts.Where(account => scope.Contains(account) && account.IsConnected).ToArray();
+        return _accounts.Where(account => scope.Contains(account) && account.IsConnected).ToList();
     }
 
     private void AddGrowUpRotationActive(AccountSession account)
@@ -4175,6 +4249,10 @@ public partial class MainWindow : Window
             return;
         }
 
+        // Read the position before the new lines grow the extent: only a viewer that was already at the bottom follows the tail.
+        var scroll = FindConsoleScrollViewer();
+        var followTail = scroll is null || IsConsoleAtBottom(scroll);
+
         _console.AddRange(_pendingLogs);
         _pendingLogs.Clear();
 
@@ -4182,16 +4260,32 @@ public partial class MainWindow : Window
             _console.RemoveRange(0, _console.Count - ConsoleLineLimit);
 
         UpdateConsoleSummary();
-        if (ConsoleList.IsLoaded && ConsoleList.Bounds.Height > 0 && ConsoleList.Items.Count > 0)
+        if (followTail)
+            Dispatcher.UIThread.Post(() => ScrollConsoleToEnd(), DispatcherPriority.Loaded);
+    }
+
+    private ScrollViewer? FindConsoleScrollViewer() =>
+        ConsoleList.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
+
+    private static bool IsConsoleAtBottom(ScrollViewer scroll) =>
+        scroll.Extent.Height - scroll.Viewport.Height - scroll.Offset.Y <= 50;
+
+    private void ScrollConsoleToEnd()
+    {
+        try
         {
-            try
-            {
-                ConsoleList.ScrollIntoView(ConsoleList.Items[^1]!);
-            }
-            catch (InvalidOperationException)
-            {
-                // Layout can change while the console is being refreshed.
-            }
+            if (WindowState == WindowState.Minimized || Bounds.Width <= 20 || Bounds.Height <= 20)
+                return;
+            var scroll = FindConsoleScrollViewer();
+            if (scroll is null)
+                return;
+            var target = Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height);
+            scroll.Offset = new Vector(scroll.Offset.X, target);
+        }
+        catch (Exception ex)
+        {
+            // A failed autoscroll must never take the window down; the log line itself is already kept.
+            Debug.WriteLine($"Console autoscroll skipped: {ex.Message}");
         }
     }
 

@@ -410,6 +410,92 @@ public sealed class FarmTargetMachine
 /// node exclusions and the server-rejection ladder. Replaces the raw
 /// <c>_farmTargets</c> dictionary; every entry is cleared on reconnect and shutdown.
 /// </summary>
+/// <summary>
+/// Process-wide reservation of farm nodes shared by every account in the client.
+/// A node one account's march is heading to or gathering is skipped by every
+/// other account's search until the claim is released or its TTL runs out.
+/// </summary>
+public static class FarmNodeClaims
+{
+    /// <summary>Safety net for a march that vanished without a resolve.</summary>
+    public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(45);
+
+    private sealed record Claim(object Owner, ulong EntityId, long X, long Y, DateTime ExpiresUtc);
+
+    private static readonly object Gate = new();
+    private static readonly List<Claim> Claims = new();
+
+    /// <summary>Claim a node for <paramref name="owner"/>; fails when another owner holds the same id or tile.</summary>
+    public static bool TryClaim(object owner, WorldEntity node, DateTime nowUtc, TimeSpan? ttl = null)
+    {
+        lock (Gate)
+        {
+            PruneExpired(nowUtc);
+            if (Claims.Any(claim => !ReferenceEquals(claim.Owner, owner) && SameNode(claim, node)))
+                return false;
+
+            Replace(owner, node, nowUtc, ttl);
+            return true;
+        }
+    }
+
+    /// <summary>Record a claim for a march already in flight (adopted), without a conflict check.</summary>
+    public static void Register(object owner, WorldEntity node, DateTime nowUtc, TimeSpan? ttl = null)
+    {
+        lock (Gate)
+        {
+            PruneExpired(nowUtc);
+            Replace(owner, node, nowUtc, ttl);
+        }
+    }
+
+    public static void Release(object owner, ulong entityId)
+    {
+        lock (Gate)
+            Claims.RemoveAll(claim => ReferenceEquals(claim.Owner, owner) && claim.EntityId == entityId);
+    }
+
+    /// <summary>Drop every claim an owner holds (reconnect, session reset, shutdown).</summary>
+    public static void ReleaseAll(object owner)
+    {
+        lock (Gate)
+            Claims.RemoveAll(claim => ReferenceEquals(claim.Owner, owner));
+    }
+
+    /// <summary>Entity ids other owners hold right now; a search by <paramref name="owner"/> must skip them.</summary>
+    public static IReadOnlySet<ulong> ClaimedByOthers(object owner, DateTime nowUtc)
+    {
+        lock (Gate)
+        {
+            PruneExpired(nowUtc);
+            return Claims.Where(claim => !ReferenceEquals(claim.Owner, owner))
+                .Select(claim => claim.EntityId).ToHashSet();
+        }
+    }
+
+    /// <summary>True when another owner holds this node's id or exact tile (a respawned node may keep its tile under a new id).</summary>
+    public static bool IsClaimedByOthers(object owner, WorldEntity node, DateTime nowUtc)
+    {
+        lock (Gate)
+        {
+            PruneExpired(nowUtc);
+            return Claims.Any(claim => !ReferenceEquals(claim.Owner, owner) && SameNode(claim, node));
+        }
+    }
+
+    private static void Replace(object owner, WorldEntity node, DateTime nowUtc, TimeSpan? ttl)
+    {
+        Claims.RemoveAll(claim => ReferenceEquals(claim.Owner, owner) && claim.EntityId == node.EntityId);
+        Claims.Add(new Claim(owner, node.EntityId, node.X, node.Y, nowUtc + (ttl ?? DefaultTtl)));
+    }
+
+    private static bool SameNode(Claim claim, WorldEntity node) =>
+        claim.EntityId == node.EntityId || (claim.X == node.X && claim.Y == node.Y);
+
+    private static void PruneExpired(DateTime nowUtc) =>
+        Claims.RemoveAll(claim => claim.ExpiresUtc <= nowUtc);
+}
+
 public sealed class FarmTargetLedger
 {
     private readonly Dictionary<int, FarmTargetMachine> _targets = new();
@@ -451,6 +537,7 @@ public sealed class FarmTargetLedger
     /// <summary>Drop targets, cooldowns and server-error ladders (reconnect / session reset).</summary>
     public void ClearTargets()
     {
+        FarmNodeClaims.ReleaseAll(this);
         _targets.Clear();
         _nextAttemptUtc.Clear();
         _serverErrorClasses.Clear();
@@ -483,7 +570,7 @@ public sealed class FarmTargetLedger
         WorldEntity target, DateTime now)
     {
         var machine = new FarmTargetMachine(entityId, dispatchedSlot, target, now);
-        _targets[slotIndex] = machine;
+        ReplaceTarget(slotIndex, machine);
         return machine;
     }
 
@@ -491,11 +578,25 @@ public sealed class FarmTargetLedger
     public FarmTargetMachine Adopt(int slotIndex, ulong entityId, AutoFarmSlotPayload slot, WorldEntity node, DateTime now)
     {
         var machine = FarmTargetMachine.Adopt(entityId, slot, node, now);
-        _targets[slotIndex] = machine;
+        ReplaceTarget(slotIndex, machine);
+        FarmNodeClaims.Register(this, node, now);
         return machine;
     }
 
-    public void Remove(int slotIndex) => _targets.Remove(slotIndex);
+    public void Remove(int slotIndex) => RemoveTarget(slotIndex);
+
+    private void RemoveTarget(int slotIndex)
+    {
+        if (_targets.Remove(slotIndex, out var machine))
+            FarmNodeClaims.Release(this, machine.EntityId);
+    }
+
+    private void ReplaceTarget(int slotIndex, FarmTargetMachine machine)
+    {
+        if (_targets.TryGetValue(slotIndex, out var previous) && previous.EntityId != machine.EntityId)
+            FarmNodeClaims.Release(this, previous.EntityId);
+        _targets[slotIndex] = machine;
+    }
 
     /// <summary>Clear one slot's retry pause (the march entity confirmed it is home).</summary>
     public void ClearSlotCooldown(int slotIndex) => _nextAttemptUtc.Remove(slotIndex);
@@ -525,7 +626,7 @@ public sealed class FarmTargetLedger
             // MapSearch finds a fresh candidate for the next march. Lost,
             // vanished, or rejected nodes are not remembered as exclusions.
 
-            _targets.Remove(slotIndex);
+            RemoveTarget(slotIndex);
         }
 
         if (returned)
@@ -587,7 +688,7 @@ public sealed class FarmTargetLedger
         TimeSpan? minimumDelay = null, TimeSpan? flatDelay = null)
     {
         if (_targets.TryGetValue(slotIndex, out var current) && ReferenceEquals(current, dispatched))
-            _targets.Remove(slotIndex);
+            RemoveTarget(slotIndex);
 
         return NoteServerError(slotIndex, classKey, now, minimumDelay, flatDelay);
     }

@@ -101,6 +101,39 @@ public sealed class AutoFarmSettings
         }
     }
 
+    /// <summary>
+    /// Assigns farm resources from the group picker. A fixed mode ("food",
+    /// "wood", "steel", "oil") sets every slot. "random" spreads the four
+    /// resources across slots, shifted by <paramref name="accountIndex"/> so
+    /// neighbouring accounts gather different mixes; the last slot picks one at random.
+    /// </summary>
+    /// <returns>False when the mode is not recognised; nothing is changed.</returns>
+    public bool ApplyFarmResourceMode(string mode, int accountIndex)
+    {
+        var fixedResource = mode switch
+        {
+            "food" => 1u,
+            "wood" => 2u,
+            "steel" => 3u,
+            "oil" => 4u,
+            "random" => 0u,
+            _ => uint.MaxValue
+        };
+        if (fixedResource == uint.MaxValue)
+            return false;
+
+        for (var index = 0; index < Slots.Count; index++)
+        {
+            if (fixedResource != 0)
+                Slots[index].Resource = fixedResource;
+            else if (index < 4)
+                Slots[index].Resource = (uint)((index + accountIndex) % 4 + 1);
+            else
+                Slots[index].Resource = (uint)Random.Shared.Next(1, 5);
+        }
+        return true;
+    }
+
     private static List<AutoFarmSlotPlan> CreateSlots()
     {
         var slots = new List<AutoFarmSlotPlan>(MaxSlots);

@@ -190,39 +190,52 @@
             </Grid.RowDefinitions>
 
             <Grid Grid.Row="0" Margin="0,0,0,10">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" MinWidth="0" />
                 </Grid.ColumnDefinitions>
                 <TextBlock Classes="sectionTitle" Text="{loc:Loc Key=AccountsTitle}" VerticalAlignment="Center" />
                 <TextBlock x:Name="AccountsSummary" Grid.Column="1" Classes="caption" Margin="12,1,0,0"
-                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                <Button x:Name="AutoTrainingButton" Grid.Column="2" Classes="secondary"
-                        Content="{loc:Loc Key=AutoTrainingStart}" ToolTip.Tip="{loc:Loc Key=AutoTrainingTip}"
-                        Click="AutoTraining_Click" />
-                <Button x:Name="AutoFarmGroupButton" Grid.Column="3" Classes="secondary" Margin="8,0,0,0"
-                        Content="{loc:Loc Key=AutoFarmGroupStart}" ToolTip.Tip="{loc:Loc Key=AutoFarmGroupTip}"
-                        Click="AutoFarmGroup_Click" />
-                <Button x:Name="GrowUpGroupButton" Grid.Column="4" Classes="secondary" Margin="8,0,0,0"
-                        Content="{loc:Loc Key=GrowUpButton}" ToolTip.Tip="{loc:Loc Key=GrowUpGroupTip}"
-                        Click="GrowUpGroup_Click" />
-                <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="6" Margin="8,0,0,0">
-                    <Button x:Name="GrowUpRotationButton" Classes="secondary"
+                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" MinWidth="0" />
+                <!-- Adaptive action bar: wraps onto extra lines instead of forcing a fixed width when the window narrows. -->
+                <WrapPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0">
+                    <Button x:Name="AutoTrainingButton" Classes="secondary" Margin="0,0,8,6"
+                            Content="{loc:Loc Key=AutoTrainingStart}" ToolTip.Tip="{loc:Loc Key=AutoTrainingTip}"
+                            Click="AutoTraining_Click" />
+                    <Button x:Name="AutoFarmGroupButton" Classes="secondary" Margin="0,0,8,6"
+                            Content="{loc:Loc Key=AutoFarmGroupStart}" ToolTip.Tip="{loc:Loc Key=AutoFarmGroupTip}"
+                            Click="AutoFarmGroup_Click" />
+                    <ComboBox x:Name="FarmResourceModeCombo" Margin="0,0,8,6" MinWidth="120"
+                              VerticalAlignment="Center" SelectedIndex="0"
+                              ToolTip.Tip="{loc:Loc Key=FarmResourceModeTip}"
+                              SelectionChanged="FarmResourceModeCombo_SelectionChanged">
+                        <ComboBoxItem Tag="random" Content="{loc:Loc Key=FarmResourceRandom}" />
+                        <ComboBoxItem Tag="food" Content="{loc:Loc Key=FarmResourceFood}" />
+                        <ComboBoxItem Tag="wood" Content="{loc:Loc Key=FarmResourceWood}" />
+                        <ComboBoxItem Tag="steel" Content="{loc:Loc Key=FarmResourceSteel}" />
+                        <ComboBoxItem Tag="oil" Content="{loc:Loc Key=FarmResourceOil}" />
+                    </ComboBox>
+                    <Button x:Name="GrowUpGroupButton" Classes="secondary" Margin="0,0,8,6"
+                            Content="{loc:Loc Key=GrowUpButton}" ToolTip.Tip="{loc:Loc Key=GrowUpGroupTip}"
+                            Click="GrowUpGroup_Click" />
+                    <Button x:Name="GrowUpRotationButton" Classes="secondary" Margin="0,0,8,6"
                             Content="{loc:Loc Key=GrowUpRotationStart}" ToolTip.Tip="{loc:Loc Key=GrowUpRotationTip}"
                             Click="GrowUpRotation_Click" />
-                    <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationBatchLabel}"
-                               VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
-                    <TextBox x:Name="GrowUpRotationBatchBox" Width="52" Text="3"
-                             ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
-                    <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationMinutesLabel}"
-                               VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
-                    <TextBox x:Name="GrowUpRotationMinutesBox" Width="52" Text="7"
-                             ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
-                </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,0,6" VerticalAlignment="Center">
+                        <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationBatchLabel}"
+                                   VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
+                        <TextBox x:Name="GrowUpRotationBatchBox" Width="52" Text="3"
+                                 ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
+                        <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationMinutesLabel}"
+                                   VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
+                        <TextBox x:Name="GrowUpRotationMinutesBox" Width="52" Text="7"
+                                 ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
+                    </StackPanel>
+                </WrapPanel>
             </Grid>
 
             <Grid Grid.Row="1" ColumnDefinitions="210,*">
@@ -631,6 +644,12 @@
 
                 <Grid Grid.Row="1">
                     <ListBox x:Name="ConsoleList" Classes="console">
+                        <!-- Plain StackPanel: the console buffer is capped at 200 lines, and VirtualizingStackPanel fails on resize + ScrollIntoView. -->
+                        <ListBox.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel />
+                            </ItemsPanelTemplate>
+                        </ListBox.ItemsPanel>
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="models:ConsoleEntry">
                                 <Grid ColumnDefinitions="Auto,Auto,*">
