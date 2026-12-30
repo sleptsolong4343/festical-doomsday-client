@@ -85,6 +85,7 @@
                         <MenuItem Header="{loc:Loc Key=MenuInvertSelection}" Click="InvertAccountSelectionMenu_Click" />
                     </MenuItem>
                     <MenuItem Header="Telegram bot settings" Click="TelegramControlSettings_Click" />
+                    <MenuItem Header="VPS servers" Click="VpsServers_Click" />
                     <MenuItem x:Name="SelectionMenuItem" Header="{loc:Loc Key=MenuSelection}">
                         <MenuItem Header="{loc:Loc Key=ActionConnect}" Click="Connect_Click" />
                         <MenuItem Header="{loc:Loc Key=DialogDisconnect}" Click="DisconnectAll_Click" />

@@ -5239,9 +5239,13 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
+            var builderFreed = false;
             lock (_cityGrowthLock)
             {
                 var previous = _citySnapshot;
+                // A construction that left the queue means its builder is free again.
+                builderFreed = previous?.Works.Any(old => old.BuildingId != 0 &&
+                    queue.Works.All(item => item.BuildingId != old.BuildingId)) ?? false;
                 _citySnapshot = new CityInfoSnapshot
                 {
                     Buildings = previous?.Buildings ?? Array.Empty<CityBuildingInfo>(),
@@ -5257,6 +5261,8 @@ public sealed class BackendService : IDisposable
                 _growUpSnapshotVersion++;
             }
 
+            if (builderFreed)
+                WakeGrowUpCityWait();
             RecordPendingGrowUpServerCost(queue);
             EmitCityQueueState();
         }
@@ -8718,6 +8724,10 @@ public sealed class BackendService : IDisposable
                     workStartedAt = activeWork?.StartTime ?? 0;
                     previousLevel = current.Buildings
                         .FirstOrDefault(existing => existing.Id == building.Id)?.Level ?? 0;
+                    // A finished upgrade frees its builder: drop that work so the planner does not keep its old finish time.
+                    var works = building.Level > previousLevel
+                        ? current.Works.Where(work => work.BuildingId != building.Id).ToArray()
+                        : current.Works;
                     var buildings = current.Buildings
                         .Where(existing => existing.Id != building.Id)
                         .Append(building)
@@ -8728,7 +8738,7 @@ public sealed class BackendService : IDisposable
                         UnbuiltBuildings = current.UnbuiltBuildings
                             .Where(existing => existing.Id != building.Id)
                             .ToArray(),
-                        Works = current.Works,
+                        Works = works,
                         QueueSlots = current.QueueSlots,
                         CityKnown = current.CityKnown,
                         QueueKnown = current.QueueKnown,
@@ -8742,6 +8752,7 @@ public sealed class BackendService : IDisposable
 
             if (building.Level > previousLevel)
             {
+                WakeGrowUpCityWait();
                 _stats.NoteUpgrade(building.Type, previousLevel, building.Level,
                     GrowUpBuildingName(building.Type), DateTime.UtcNow);
                 if (previousLevel > 0)
@@ -9766,6 +9777,26 @@ public sealed class BackendService : IDisposable
         {
             lock (_growUpLock)
                 _growUpNextActionAt = Monotonic.Now + Math.Max(0, secondsFromNow);
+        }
+
+        /// <summary>
+        /// Ends the wait for the running construction now, so the next tick re-plans (or re-reads the city)
+        /// instead of waiting for the estimated finish time.
+        /// </summary>
+        private void WakeGrowUpCityWait()
+        {
+            lock (_growUpLock)
+            {
+                if (_growUpCityEnabled)
+                    _growUpNextActionAt = Monotonic.Now;
+            }
+        }
+
+        private bool HasActiveCityConstruction()
+        {
+            var nowUnix = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            lock (_cityGrowthLock)
+                return _citySnapshot?.Works.Any(work => work.EndTime == 0 || work.EndTime > nowUnix) ?? false;
         }
 
         private void EmitGrowUpState(
@@ -15590,6 +15621,9 @@ public sealed class BackendService : IDisposable
 
             if (opcode == Protocol.GuildAssistUpdateNotice)
             {
+                // Alliance help shortens the running construction on the server: end the old wait so the city is re-read now.
+                if (HasActiveCityConstruction())
+                    WakeGrowUpCityWait();
                 RequestAllianceAssistList();
                 return;
             }

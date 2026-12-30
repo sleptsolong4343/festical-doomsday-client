@@ -406,6 +406,19 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void VpsServers_Click(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dialog = new VpsServersWindow(_accounts);
+            await dialog.ShowDialog(this);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        {
+            AddLog($"Could not open VPS servers: {exception.Message}", "error");
+        }
+    }
+
     private EmbeddedTelegramBotHost EnsureTelegramBotHost()
     {
         if (_telegramBotHost is not null)
@@ -2063,7 +2076,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (FarmResourceModeCombo.SelectedItem is not ComboBoxItem { Tag: string mode })
+            // The field is still null when SelectedIndex fires during InitializeComponent.
+            if (FarmResourceModeCombo?.SelectedItem is not ComboBoxItem { Tag: string mode })
                 return;
 
             // Index in the group decides the "random" rotation, so each account gets a different mix.

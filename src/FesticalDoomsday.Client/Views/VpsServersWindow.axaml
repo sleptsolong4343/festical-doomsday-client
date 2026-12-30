@@ -1,0 +1,55 @@
+<Window xmlns="https://github.com/avaloniaui"
+		xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+		x:Class="FesticalDoomsday.Client.Views.VpsServersWindow"
+		Title="VPS servers"
+		Width="860" Height="600" MinWidth="720" MinHeight="520"
+		WindowStartupLocation="CenterOwner"
+		Background="{StaticResource WindowBackgroundBrush}"
+		Foreground="{StaticResource InkBrush}">
+	<Grid Margin="16" RowDefinitions="*,Auto,Auto">
+		<Grid Grid.Row="0" ColumnDefinitions="240,16,*">
+			<DockPanel Grid.Column="0">
+				<StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+					<Button x:Name="AddServerButton" Content="Add" MinWidth="90" />
+					<Button x:Name="RemoveServerButton" Content="Remove" Classes="secondary" MinWidth="90" />
+				</StackPanel>
+				<ListBox x:Name="ServerList">
+					<ListBox.ItemTemplate>
+						<DataTemplate>
+							<TextBlock Text="{Binding Name}" />
+						</DataTemplate>
+					</ListBox.ItemTemplate>
+				</ListBox>
+			</DockPanel>
+
+			<ScrollViewer Grid.Column="2">
+				<StackPanel x:Name="FormPanel" Spacing="8">
+					<TextBlock Classes="label" Text="Name" />
+					<TextBox x:Name="NameBox" />
+					<TextBlock Classes="label" Text="Host" />
+					<TextBox x:Name="HostBox" PlaceholderText="203.0.113.10" />
+					<TextBlock Classes="label" Text="Port" />
+					<TextBox x:Name="PortBox" Text="22" />
+					<TextBlock Classes="label" Text="User" />
+					<TextBox x:Name="UserBox" />
+					<TextBlock Classes="label" Text="Password" />
+					<TextBox x:Name="PasswordBox" PasswordChar="*" />
+					<TextBlock Classes="label" Text="Private key path (optional, tried in addition to the password)" />
+					<TextBox x:Name="KeyPathBox" />
+					<TextBlock Classes="label" Text="Target folder on the VPS (~ = login home folder)" />
+					<TextBox x:Name="BotDirectoryBox" PlaceholderText="~/festical" />
+					<TextBlock Classes="label" Text="Groups to sync" />
+					<StackPanel x:Name="GroupPanel" Spacing="4" />
+				</StackPanel>
+			</ScrollViewer>
+		</Grid>
+
+		<TextBlock Grid.Row="1" x:Name="StatusText" TextWrapping="Wrap" Margin="0,10,0,0" />
+
+		<StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,10,0,0">
+			<Button x:Name="SaveButton" Content="Save list" Classes="secondary" MinWidth="110" />
+			<Button x:Name="SyncButton" Content="Sync to VPS" MinWidth="120" />
+			<Button x:Name="CloseButton" Content="Close" Classes="secondary" MinWidth="90" />
+		</StackPanel>
+	</Grid>
+</Window>
