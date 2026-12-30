@@ -41,7 +41,16 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _memoryTimer = new();
     private readonly DispatcherTimer _logFlushTimer = new();
     private readonly DispatcherTimer _uiRefreshTimer = new();
+    private readonly DispatcherTimer _growUpRotationTimer = new();
+    private readonly List<AccountSession> _growUpRotationActive = new();
     private readonly Process _selfProcess = Process.GetCurrentProcess();
+    private const int MaxGrowUpRotationBatchSize = 100;
+    private const int MaxGrowUpRotationMinutes = 1440;
+    private IReadOnlyList<AccountSession>? _growUpRotationScope;
+    private bool _growUpRotationEnabled;
+    private int _growUpRotationCursor;
+    private int _growUpRotationBatchSize = GrowUpRotationPlanner.DefaultBatchSize;
+    private int _growUpRotationMinutes = GrowUpRotationPlanner.DefaultBatchMinutes;
 
     // Optional on-disk mirror of the console (env FTCLIENT_LOG_FILE): the
     // in-window console is capped and drops the oldest lines, which makes a
@@ -137,7 +146,8 @@ public partial class MainWindow : Window
         AccountCards.ItemsSource = _visibleAccounts;
         AccountTree.ItemsSource = _accountGroups;
         ConsoleList.ItemsSource = _console;
-        _logFlushTimer.Interval = TimeSpan.FromMilliseconds(120);
+        // Console output is refreshed at most once a second to keep rendering cheap on weak hosts.
+        _logFlushTimer.Interval = TimeSpan.FromSeconds(1);
         _logFlushTimer.Tick += (_, _) => FlushConsoleQueue();
         _uiRefreshTimer.Interval = TimeSpan.FromMilliseconds(100);
         _uiRefreshTimer.Tick += (_, _) =>
@@ -172,9 +182,11 @@ public partial class MainWindow : Window
         _memoryTimer.Tick += (_, _) => UpdateMemoryUsage();
         UpdateMemoryUsage();
         _memoryTimer.Start();
+        _growUpRotationTimer.Tick += (_, _) => AdvanceGrowUpRotation();
         Closed += (_, _) =>
         {
             _windowClosed = true;
+            StopGrowUpRotation(announce: false);
             try
             {
                 _logFile?.Dispose();
@@ -1703,6 +1715,11 @@ public partial class MainWindow : Window
         GrowUpGroupButton.Content = Localizer.Instance[
             connectedAccounts.Any(account => account.GrowUpEnabled) ? "GrowUpGroupOn" : "GrowUpButton"];
         GrowUpGroupButton.IsEnabled = connectedAccounts.Length > 0 && !busy;
+        GrowUpRotationButton.Content = Localizer.Instance[
+            _growUpRotationEnabled ? "GrowUpRotationOn" : "GrowUpRotationStart"];
+        GrowUpRotationButton.IsEnabled = _growUpRotationEnabled || (connectedAccounts.Length > 0 && !busy);
+        GrowUpRotationBatchBox.IsEnabled = !_growUpRotationEnabled;
+        GrowUpRotationMinutesBox.IsEnabled = !_growUpRotationEnabled;
         var hasConnectedSelectedAccount = selectedAccounts
             .Any(account => account.IsConnected);
         JoinSelectedMenuItem.IsEnabled = hasConnectedSelectedAccount && !busy;
@@ -2048,20 +2065,8 @@ public partial class MainWindow : Window
         foreach (var account in changing)
         {
             var ok = start
-                ? TrySendToBackend(account, new
-                {
-                    action = "growup_start",
-                    account = account.CapturePath,
-                    mode = "city",
-                    research = true,
-                    heroes = true,
-                    use_bag_resources = false
-                })
-                : TrySendToBackend(account, new
-                {
-                    action = "growup_stop",
-                    account = account.CapturePath
-                });
+                ? TrySendGrowUpStart(account)
+                : TrySendGrowUpStop(account);
             if (ok)
                 sent++;
         }
@@ -2073,6 +2078,169 @@ public partial class MainWindow : Window
         AddLog(message, start ? "success" : "info");
         UpdateControls();
     }
+
+    private void GrowUpRotation_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_growUpRotationEnabled)
+            StopGrowUpRotation(announce: true);
+        else
+            StartGrowUpRotation();
+
+        UpdateControls();
+    }
+
+    private void StartGrowUpRotation()
+    {
+        var batchSize = GrowUpRotationPlanner.ParseSetting(
+            GrowUpRotationBatchBox.Text, GrowUpRotationPlanner.DefaultBatchSize, MaxGrowUpRotationBatchSize);
+        var minutes = GrowUpRotationPlanner.ParseSetting(
+            GrowUpRotationMinutesBox.Text, GrowUpRotationPlanner.DefaultBatchMinutes, MaxGrowUpRotationMinutes);
+        GrowUpRotationBatchBox.Text = batchSize.ToString(CultureInfo.InvariantCulture);
+        GrowUpRotationMinutesBox.Text = minutes.ToString(CultureInfo.InvariantCulture);
+
+        var selected = GetSelectedAccounts();
+        _growUpRotationScope = selected.Count > 0 ? selected.ToArray() : null;
+        _growUpRotationBatchSize = batchSize;
+        _growUpRotationMinutes = minutes;
+        _growUpRotationCursor = 0;
+        _growUpRotationEnabled = true;
+
+        var stopped = 0;
+        foreach (var account in GetGrowUpRotationQueue())
+        {
+            if (TrySendGrowUpStop(account))
+                stopped++;
+        }
+
+        var message = Localizer.Instance.Format("TextGrowUpRotationStarted", stopped, batchSize, minutes);
+        SetStatus(message, "success");
+        AddLog(message, "success");
+        AdvanceGrowUpRotation();
+    }
+
+    private void AdvanceGrowUpRotation()
+    {
+        _growUpRotationTimer.Stop();
+        if (!_growUpRotationEnabled)
+            return;
+
+        var queue = GetGrowUpRotationQueue();
+        var batch = GrowUpRotationPlanner.NextBatch(queue, _growUpRotationCursor, _growUpRotationBatchSize, out var nextCursor);
+        _growUpRotationCursor = nextCursor;
+
+        foreach (var account in _growUpRotationActive.ToArray())
+        {
+            if (batch.Contains(account))
+                continue;
+
+            if (!account.IsConnected || TrySendGrowUpStop(account))
+                RemoveGrowUpRotationActive(account);
+        }
+
+        foreach (var account in batch)
+        {
+            if (_growUpRotationActive.Contains(account))
+                continue;
+
+            if (TrySendGrowUpStart(account))
+                AddGrowUpRotationActive(account);
+        }
+
+        if (batch.Count == 0)
+        {
+            var waiting = Localizer.Instance.Format("TextGrowUpRotationWaiting", 1);
+            SetStatus(waiting, "warn");
+            AddLog(waiting, "warn");
+            _growUpRotationTimer.Interval = TimeSpan.FromMinutes(1);
+        }
+        else
+        {
+            var names = string.Join(", ", _growUpRotationActive.Select(account => account.Name));
+            var message = Localizer.Instance.Format("TextGrowUpRotationBatch",
+                _growUpRotationActive.Count, queue.Count, names, _growUpRotationMinutes);
+            SetStatus(message, "info");
+            AddLog(message, "info");
+            _growUpRotationTimer.Interval = TimeSpan.FromMinutes(_growUpRotationMinutes);
+        }
+
+        _growUpRotationTimer.Start();
+    }
+
+    private void StopGrowUpRotation(bool announce)
+    {
+        _growUpRotationTimer.Stop();
+        _growUpRotationEnabled = false;
+        _growUpRotationScope = null;
+        _growUpRotationCursor = 0;
+
+        var stopped = 0;
+        foreach (var account in _growUpRotationActive.ToArray())
+        {
+            if (account.IsConnected && TrySendGrowUpStop(account))
+                stopped++;
+            RemoveGrowUpRotationActive(account);
+        }
+
+        if (!announce)
+            return;
+
+        var message = Localizer.Instance.Format("TextGrowUpRotationStopped", stopped);
+        SetStatus(message, "info");
+        AddLog(message, "info");
+    }
+
+    private IReadOnlyList<AccountSession> GetGrowUpRotationQueue()
+    {
+        var scope = _growUpRotationScope;
+        if (scope is null)
+            return _accounts.Where(account => account.IsConnected).ToArray();
+
+        return _accounts.Where(account => scope.Contains(account) && account.IsConnected).ToArray();
+    }
+
+    private void AddGrowUpRotationActive(AccountSession account)
+    {
+        if (_growUpRotationActive.Contains(account))
+            return;
+
+        _growUpRotationActive.Add(account);
+        account.PropertyChanged += GrowUpRotationAccountChanged;
+    }
+
+    private void RemoveGrowUpRotationActive(AccountSession account)
+    {
+        if (!_growUpRotationActive.Remove(account))
+            return;
+
+        account.PropertyChanged -= GrowUpRotationAccountChanged;
+    }
+
+    private void GrowUpRotationAccountChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AccountSession.IsConnected)
+            && sender is AccountSession { IsConnected: false } account)
+        {
+            RemoveGrowUpRotationActive(account);
+        }
+    }
+
+    private bool TrySendGrowUpStart(AccountSession account) =>
+        TrySendToBackend(account, new
+        {
+            action = "growup_start",
+            account = account.CapturePath,
+            mode = "city",
+            research = true,
+            heroes = true,
+            use_bag_resources = false
+        });
+
+    private bool TrySendGrowUpStop(AccountSession account) =>
+        TrySendToBackend(account, new
+        {
+            action = "growup_stop",
+            account = account.CapturePath
+        });
 
     private void DisableCustomServer_Click(object? sender, RoutedEventArgs e)
     {
@@ -3924,9 +4092,7 @@ public partial class MainWindow : Window
 
     // ---- console -----------------------------------------------------------
 
-    private const int ConsoleLineLimit = 500;
-    private const int DebugConsoleLineLimit = 2000;
-    private const int ConsoleLinesPerFlush = 120;
+    private const int ConsoleLineLimit = 200;
     private const int MaxPendingLogs = 4000;
 
     private void ClearConsole_Click(object? sender, RoutedEventArgs e)
@@ -3985,7 +4151,7 @@ public partial class MainWindow : Window
 
         _pendingLogs.Enqueue(new ConsoleEntry(DateTime.Now, level, trimmed));
         // A sustained Debug flood must not grow the pending queue without
-        // bound (the flush drains only ConsoleLinesPerFlush per tick): drop
+        // bound (the flush drains the whole queue once a second): drop
         // the oldest queued lines beyond the cap.
         while (_pendingLogs.Count > MaxPendingLogs)
             _pendingLogs.Dequeue();
@@ -4009,12 +4175,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        for (var added = 0; added < ConsoleLinesPerFlush && _pendingLogs.Count > 0; added++)
-            _console.Add(_pendingLogs.Dequeue());
+        _console.AddRange(_pendingLogs);
+        _pendingLogs.Clear();
 
-        var limit = AppLog.IsDebug ? DebugConsoleLineLimit : ConsoleLineLimit;
-        if (_console.Count > limit)
-            _console.RemoveRange(0, _console.Count - limit);
+        if (_console.Count > ConsoleLineLimit)
+            _console.RemoveRange(0, _console.Count - ConsoleLineLimit);
 
         UpdateConsoleSummary();
         if (ConsoleList.IsLoaded && ConsoleList.Bounds.Height > 0 && ConsoleList.Items.Count > 0)

@@ -1712,10 +1712,12 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, ChessBoardBox> _chessBoxes = new();
         private readonly HashSet<ulong> _rebuiltBuildingIds = new();
         private bool _rebuildListKnown;
-        private BrokenBuildingCatalog? _brokenBuildingCatalog;
-        private bool _brokenBuildingCatalogFailed;
-        private ChessboardCatalog? _chessboardCatalog;
-        private bool _chessboardCatalogFailed;
+        // The static JSON tables are read from disk once and shared by every account.
+        private static readonly object SharedCatalogLock = new();
+        private static BrokenBuildingCatalog? _brokenBuildingCatalog;
+        private static bool _brokenBuildingCatalogFailed;
+        private static ChessboardCatalog? _chessboardCatalog;
+        private static bool _chessboardCatalogFailed;
         private bool _ksStageInfoKnown;
         private readonly HashSet<uint> _ksClearedStages = new();
         private readonly Dictionary<uint, uint> _ksSavedFormation = new();
@@ -1723,8 +1725,8 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, uint> _cityTaskStatuses = new();
         private readonly HashSet<(ShelterStepKind Kind, uint Id)> _shelterRefused = new();
         private PendingShelterStep? _shelterPending;
-        private ShelterAreaCatalog? _shelterAreaCatalog;
-        private bool _shelterAreaCatalogFailed;
+        private static ShelterAreaCatalog? _shelterAreaCatalog;
+        private static bool _shelterAreaCatalogFailed;
         private double _shelterLastIdleReport;
 
         private sealed record GrowUpResourceOperation(
@@ -1787,6 +1789,8 @@ public sealed class BackendService : IDisposable
         private bool _growUpHeroStateUnknown;
         private bool _growUpHeroBagRefreshSeen;
         private bool _growUpHeroRosterRefreshSeen;
+        // UTC day on which the bag ran out of hero EXP manuals; feeding stays paused until the day changes.
+        private DateTime? _heroExpExhaustedUtcDate;
 
         // ---- Refinery (Smelting Vat, building 1074) -------------------------
         // The server is authoritative: every Query/Plant/Harvest reply carries
@@ -1816,6 +1820,7 @@ public sealed class BackendService : IDisposable
         // ---- Auto Training --------------------------------------------------
         private const double AutoTrainCheckIntervalSeconds = 4 * 60 * 60;
         private const double AutoTrainRetryIntervalSeconds = 90;
+        private const double AutoTrainFinishGraceSeconds = 2;
         private const double AutoTrainReplyTimeoutSeconds = 30;
         private static readonly IReadOnlyDictionary<uint, uint> AutoTrainBuildingTroopTypes = new Dictionary<uint, uint>
         {
@@ -1831,6 +1836,7 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, HashSet<uint>> _autoTrainRejectedArmyIds = new();
         private readonly Dictionary<uint, AutoTrainChoice> _autoTrainChoices = new();
         private readonly Dictionary<uint, AutoTrainCapacityLimit> _autoTrainCapacityLimits = new();
+        private readonly Dictionary<uint, AutoTrainAccepted> _autoTrainAccepted = new();
         private readonly HashSet<uint> _autoTrainAcceptedWork = new();
         private (string Status, string Message)? _autoTrainStall;
         private double _autoTrainNextCityRefreshAt;
@@ -1841,6 +1847,7 @@ public sealed class BackendService : IDisposable
         private volatile bool _autoTrainWorkerStop;
         private sealed record AutoTrainChoice(uint ArmyId, uint BatchCount);
         private sealed record AutoTrainCapacityLimit(uint BarracksLevel, uint BatchCount);
+        private sealed record AutoTrainAccepted(uint ArmyId, uint BatchCount, uint BarracksLevel);
         private sealed record AutoTrainPending(uint BarrackId, bool Collect, uint ArmyId, uint BatchCount, double SentAt);
 
         // ---- Auto Farm ------------------------------------------------------
@@ -3879,7 +3886,7 @@ public sealed class BackendService : IDisposable
         private ShelterAreaCatalog? GrowUpShelterAreas()
         {
             string error;
-            lock (_shelterLock)
+            lock (SharedCatalogLock)
             {
                 if (_shelterAreaCatalog is not null || _shelterAreaCatalogFailed)
                     return _shelterAreaCatalog;
@@ -3901,7 +3908,7 @@ public sealed class BackendService : IDisposable
         private ChessboardCatalog? GrowUpChessboard()
         {
             string error;
-            lock (_shelterLock)
+            lock (SharedCatalogLock)
             {
                 if (_chessboardCatalog is not null || _chessboardCatalogFailed)
                     return _chessboardCatalog;
@@ -3923,7 +3930,7 @@ public sealed class BackendService : IDisposable
         private BrokenBuildingCatalog? GrowUpBrokenBuildings()
         {
             string error;
-            lock (_shelterLock)
+            lock (SharedCatalogLock)
             {
                 if (_brokenBuildingCatalog is not null || _brokenBuildingCatalogFailed)
                     return _brokenBuildingCatalog;
@@ -5720,7 +5727,7 @@ public sealed class BackendService : IDisposable
                     if (work?.WorkStatus == 1 && work.EndTime > nowUnix)
                     {
                         _autoTrainNextActionAt[barrackId] = Math.Min(
-                            now + AutoTrainCheckIntervalSeconds, now + work.EndTime - nowUnix);
+                            now + AutoTrainCheckIntervalSeconds, now + work.EndTime - nowUnix + AutoTrainFinishGraceSeconds);
                         continue;
                     }
 
@@ -5749,6 +5756,12 @@ public sealed class BackendService : IDisposable
             if (collect)
             {
                 TrySendAutoTrain(selectedBarrack, collect: true, armyId: 0);
+                return;
+            }
+
+            if (TryGetVerifiedTrainChoice(selectedBarrack) is { } verified)
+            {
+                TrySendAutoTrain(selectedBarrack, collect: false, armyId: verified.ArmyId);
                 return;
             }
 
@@ -5834,6 +5847,23 @@ public sealed class BackendService : IDisposable
                 .ToArray();
         }
 
+        // Returns the troop the server last accepted in this barrack, or null once a barracks level-up invalidates it.
+        private AutoTrainAccepted? TryGetVerifiedTrainChoice(uint barrackId)
+        {
+            lock (_autoTrainLock)
+            {
+                if (!_autoTrainAccepted.TryGetValue(barrackId, out var accepted))
+                    return null;
+                var level = AutoTrainBarracksLevel(barrackId);
+                if (level is { } current && current != accepted.BarracksLevel)
+                {
+                    _autoTrainAccepted.Remove(barrackId);
+                    return null;
+                }
+                return accepted;
+            }
+        }
+
         private void TrySendAutoTrain(uint barrackId, bool collect, uint armyId)
         {
             var game = _game;
@@ -5886,6 +5916,8 @@ public sealed class BackendService : IDisposable
                         batchCount = Math.Min(batchCount, choice.BatchCount);
                     if (GetAutoTrainCapacityLimit(barrackId) is { } capacityLimit)
                         batchCount = Math.Min(batchCount, capacityLimit);
+                    if (_autoTrainAccepted.TryGetValue(barrackId, out var verified) && verified.ArmyId == armyId)
+                        batchCount = Math.Min(batchCount, verified.BatchCount);
                 }
             }
 
@@ -5946,7 +5978,7 @@ public sealed class BackendService : IDisposable
                 {
                     0 or 2 => now,
                     1 when work.EndTime > nowUnix => Math.Min(
-                        now + AutoTrainCheckIntervalSeconds, now + work.EndTime - nowUnix),
+                        now + AutoTrainCheckIntervalSeconds, now + work.EndTime - nowUnix + AutoTrainFinishGraceSeconds),
                     _ => now + AutoTrainRetryIntervalSeconds
                 };
             }
@@ -5980,6 +6012,8 @@ public sealed class BackendService : IDisposable
                 if (pending is null || pending.Collect != collect)
                     return;
                 _autoTrainPending = null;
+                if (!collect && errorCode != 0)
+                    _autoTrainAccepted.Remove(pending.BarrackId);
                 if (errorCode == 0)
                 {
                     if (collect)
@@ -5994,6 +6028,8 @@ public sealed class BackendService : IDisposable
                     {
                         _autoTrainAcceptedWork.Add(pending.BarrackId);
                         _autoTrainChoices.Remove(pending.BarrackId);
+                        _autoTrainAccepted[pending.BarrackId] = new AutoTrainAccepted(
+                            pending.ArmyId, pending.BatchCount, AutoTrainBarracksLevel(pending.BarrackId) ?? 0);
                         if (_autoTrainRejectedArmyIds.TryGetValue(pending.BarrackId, out var rejectedArmyIds))
                             rejectedArmyIds.Remove(pending.ArmyId);
                         _autoTrainCandidateIndexes[pending.BarrackId] = 0;
@@ -6154,6 +6190,7 @@ public sealed class BackendService : IDisposable
         private void ResetAutoTrainProgress()
         {
             _autoTrainRejectedArmyIds.Clear();
+            _autoTrainAccepted.Clear();
             _autoTrainChoices.Clear();
             _autoTrainCandidateIndexes.Clear();
             _autoTrainStall = null;
@@ -7100,6 +7137,7 @@ public sealed class BackendService : IDisposable
                     _growUpCityEnabled = city;
                     _growUpResearchEnabled = research;
                     _growUpHeroesEnabled = heroes;
+                    _heroExpExhaustedUtcDate = null;
                     _growUpUseBagResources = useBagResources;
                     _growUpProbePending = true;
                     _growUpNextActionAt = 0;
@@ -8964,6 +9002,22 @@ public sealed class BackendService : IDisposable
                 _growUpHeroNextAt = Monotonic.Now + Math.Max(0, secondsFromNow);
         }
 
+        private bool IsHeroExpPausedForUtcDay()
+        {
+            lock (_growUpLock)
+            {
+                if (_heroExpExhaustedUtcDate is not { } day)
+                    return false;
+                if (day == DateTime.UtcNow.Date)
+                    return true;
+                _heroExpExhaustedUtcDate = null;
+                return false;
+            }
+        }
+
+        private static double SecondsUntilNextUtcDay() =>
+            Math.Max(1, (DateTime.UtcNow.Date.AddDays(1) - DateTime.UtcNow).TotalSeconds);
+
         // ---- GrowUP: Research Lab -------------------------------------------
         // The lab researches exactly one technology at a time. The server
         // pushes the full state (AllTechNotice): every tech level plus the
@@ -9395,6 +9449,12 @@ public sealed class BackendService : IDisposable
             if (now < nextAt)
                 return;
 
+            if (IsHeroExpPausedForUtcDay())
+            {
+                ScheduleGrowUpHero(SecondsUntilNextUtcDay());
+                return;
+            }
+
             HeroRecord[] roster;
             bool rosterKnown;
             lock (_bountyLock)
@@ -9432,8 +9492,11 @@ public sealed class BackendService : IDisposable
                 .ToArray();
             if (manuals.Length == 0)
             {
-                ScheduleGrowUpHero(30);
-                EmitGrowUpState(true, "waiting_heroes", "No hero EXP manuals are in the bag.");
+                lock (_growUpLock)
+                    _heroExpExhaustedUtcDate = DateTime.UtcNow.Date;
+                ScheduleGrowUpHero(SecondsUntilNextUtcDay());
+                EmitGrowUpState(true, "waiting_heroes",
+                    "No hero EXP manuals are in the bag; hero feeding is paused until 00:00 UTC or a manual GrowUP restart.");
                 return;
             }
 

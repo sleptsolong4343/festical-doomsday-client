@@ -196,6 +196,7 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock Classes="sectionTitle" Text="{loc:Loc Key=AccountsTitle}" VerticalAlignment="Center" />
                 <TextBlock x:Name="AccountsSummary" Grid.Column="1" Classes="caption" Margin="12,1,0,0"
@@ -209,6 +210,19 @@
                 <Button x:Name="GrowUpGroupButton" Grid.Column="4" Classes="secondary" Margin="8,0,0,0"
                         Content="{loc:Loc Key=GrowUpButton}" ToolTip.Tip="{loc:Loc Key=GrowUpGroupTip}"
                         Click="GrowUpGroup_Click" />
+                <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="6" Margin="8,0,0,0">
+                    <Button x:Name="GrowUpRotationButton" Classes="secondary"
+                            Content="{loc:Loc Key=GrowUpRotationStart}" ToolTip.Tip="{loc:Loc Key=GrowUpRotationTip}"
+                            Click="GrowUpRotation_Click" />
+                    <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationBatchLabel}"
+                               VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
+                    <TextBox x:Name="GrowUpRotationBatchBox" Width="52" Text="3"
+                             ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
+                    <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationMinutesLabel}"
+                               VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
+                    <TextBox x:Name="GrowUpRotationMinutesBox" Width="52" Text="7"
+                             ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
+                </StackPanel>
             </Grid>
 
             <Grid Grid.Row="1" ColumnDefinitions="210,*">
