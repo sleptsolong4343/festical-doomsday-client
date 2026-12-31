@@ -21,6 +21,10 @@ public sealed class GrowUpRotationService : IDisposable
     public const int MaxMinutes = 1440;
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(1);
 
+    /// <summary>Gap between waking accounts of one batch: 2-3 s, so their start packets do not land together.</summary>
+    private const int WakeStaggerMinMilliseconds = 2000;
+    private const int WakeStaggerJitterMilliseconds = 1000;
+
     private readonly ITelegramControlBackend _backend;
     private readonly Func<IReadOnlyList<string>> _loadAccounts;
     private readonly Action<string>? _log;
@@ -183,8 +187,11 @@ public sealed class GrowUpRotationService : IDisposable
                 _active.Remove(path);
         }
 
+        var wakeAttempts = 0;
         foreach (var path in plan.ToWake)
         {
+            if (wakeAttempts++ > 0)
+                Thread.Sleep(WakeStaggerMinMilliseconds + Random.Shared.Next(WakeStaggerJitterMilliseconds));
             if (SendWake(path))
                 _active.Add(path);
         }

@@ -75,6 +75,9 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, AccountStatsWindow> _accountStatsWindows =
         new(StringComparer.OrdinalIgnoreCase);
     private bool _windowClosed;
+    private static readonly TimeSpan AccountCardsRefreshInterval = TimeSpan.FromSeconds(2);
+    private DateTime _accountCardsUpdatedAt = DateTime.MinValue;
+    private bool _accountCardsRetryQueued;
     private bool _buildCaptureRunning;
     private bool _bulkConnectRunning;
     private bool _guildActionRunning;
@@ -155,10 +158,15 @@ public partial class MainWindow : Window
         _uiRefreshTimer.Tick += (_, _) =>
         {
             _uiRefreshTimer.Stop();
-            UpdateAccountCards();
+            RefreshAccountCardsIfDue();
             UpdateControls();
             UpdateConnectionStatus();
             UpdateStatusLine();
+        };
+        PropertyChanged += (_, e) =>
+        {
+            if (e.Property == WindowStateProperty)
+                RefreshUi();
         };
         Localizer.Instance.LanguageChanged += OnLanguageChanged;
         // Selecting the current language is not a switch, so this only syncs
@@ -180,7 +188,7 @@ public partial class MainWindow : Window
             AddLog($"Telegram bot could not be started: {exception.Message}", "error");
         }
         RefreshUi();
-        _memoryTimer.Interval = TimeSpan.FromSeconds(1);
+        _memoryTimer.Interval = TimeSpan.FromSeconds(2);
         _memoryTimer.Tick += (_, _) => UpdateMemoryUsage();
         UpdateMemoryUsage();
         _memoryTimer.Start();
@@ -1339,6 +1347,32 @@ public partial class MainWindow : Window
         UpdateVisibleAccounts();
 
         EmptyAccountsHint.IsVisible = _accounts.Count == 0;
+    }
+
+    /// <summary>Repaints account cards at most every two seconds and never while the window is minimized.</summary>
+    private void RefreshAccountCardsIfDue()
+    {
+        if (_windowClosed || WindowState == WindowState.Minimized)
+            return;
+
+        var wait = AccountCardsRefreshInterval - (DateTime.UtcNow - _accountCardsUpdatedAt);
+        if (wait > TimeSpan.Zero)
+        {
+            if (!_accountCardsRetryQueued)
+            {
+                _accountCardsRetryQueued = true;
+                DispatcherTimer.RunOnce(() =>
+                {
+                    _accountCardsRetryQueued = false;
+                    RefreshUi();
+                }, wait);
+            }
+
+            return;
+        }
+
+        _accountCardsUpdatedAt = DateTime.UtcNow;
+        UpdateAccountCards();
     }
 
     private void UpdateVisibleAccounts()

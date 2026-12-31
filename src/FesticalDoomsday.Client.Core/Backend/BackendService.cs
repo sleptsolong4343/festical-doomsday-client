@@ -227,6 +227,8 @@ public sealed class BackendService : IDisposable
     private const double AllianceHelpCooldown = 5.0;
     private const double AllianceHelpFastMinDelay = 0.1;
     private const double AllianceHelpFastMaxDelay = 0.5;
+    private const double AllianceNoticeListMinDelay = 0.15;
+    private const double AllianceNoticeListMaxDelay = 0.6;
     private const double GuildRefreshInterval = 20.0;
 
     private static readonly Dictionary<(string Host, int Port), int> KnownGameServerPortOffsets = new()
@@ -1848,6 +1850,7 @@ public sealed class BackendService : IDisposable
         private double _radarAcceptBackoffUntil;
         private readonly Dictionary<ulong, double> _radarMarchBackoffUntil = new();
         private readonly Dictionary<ulong, double> _radarRewardBackoffUntil = new();
+        private double _radarPausedUntil;
         private int _radarAcceptsOk;
         private int _radarMarchesSent;
         private int _radarRewardsOk;
@@ -1860,6 +1863,9 @@ public sealed class BackendService : IDisposable
         private const double RadarMarchBackoffSeconds = 60;
         private const double RadarRewardBackoffSeconds = 60;
         private const double RadarManualPassSeconds = 60;
+        // Server error for a march the hero cannot take (not enough stamina); accept and march work pause for an hour.
+        private const int RadarStaminaErrorCode = 5007;
+        private const double RadarStaminaPauseSeconds = 3600;
         private const int RadarManualPollMilliseconds = 500;
         private sealed record RadarArmy(ulong Hero1, ulong Hero2, IReadOnlyList<(uint TroopId, ulong Count)> Troops);
         // hero id -> star (rank) at which the server reported the level cap; cleared on rank-up or session reset.
@@ -1900,6 +1906,8 @@ public sealed class BackendService : IDisposable
         // ---- Auto Training --------------------------------------------------
         private const double AutoTrainCheckIntervalSeconds = 4 * 60 * 60;
         private const double AutoTrainRetryIntervalSeconds = 90;
+        private const double AutoTrainBusyPauseSeconds = 30 * 60;
+        private const double AutoTrainRejectedTroopBlockSeconds = 90 * 60;
         private const double AutoTrainFinishGraceSeconds = 2;
         private const double AutoTrainReplyTimeoutSeconds = 30;
         private static readonly IReadOnlyDictionary<uint, uint> AutoTrainBuildingTroopTypes = new Dictionary<uint, uint>
@@ -1914,6 +1922,8 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, double> _autoTrainNextActionAt = new();
         private readonly Dictionary<uint, int> _autoTrainCandidateIndexes = new();
         private readonly Dictionary<uint, HashSet<uint>> _autoTrainRejectedArmyIds = new();
+        // Troops the server refused with error 102 or 5804: skipped until this monotonic time.
+        private readonly Dictionary<uint, double> _autoTrainTroopBlockedUntil = new();
         private readonly Dictionary<uint, AutoTrainChoice> _autoTrainChoices = new();
         private readonly Dictionary<uint, AutoTrainCapacityLimit> _autoTrainCapacityLimits = new();
         private readonly Dictionary<uint, AutoTrainAccepted> _autoTrainAccepted = new();
@@ -3919,6 +3929,9 @@ public sealed class BackendService : IDisposable
             }
         }
 
+        /// <summary>False once this account's connection is closed or the backend has moved on; loops stop quietly.</summary>
+        private bool IsLinkOpen(GameClient game) => !_shutdown && ReferenceEquals(_game, game) && game.IsOpen;
+
         /// <summary>
         /// Reward collect step: list the mails, then claim attachments in batches.
         /// Runs only inside a Reward collect pass, which exists only while Auto Collect Rewards is on.
@@ -3945,7 +3958,7 @@ public sealed class BackendService : IDisposable
                 .ToArray();
             for (var offset = 0; offset < claimable.Length; offset += MailClaimBatchSize)
             {
-                if (_shutdown || _game is null || _giftCollectCancelRequested)
+                if (!IsLinkOpen(game) || _giftCollectCancelRequested)
                     return;
 
                 var batch = claimable.Skip(offset).Take(MailClaimBatchSize).ToArray();
@@ -3964,10 +3977,12 @@ public sealed class BackendService : IDisposable
 
         private void StartShelterAutomation(GameClient game)
         {
+            if (!IsLinkOpen(game))
+                return;
             try
             {
-                game.Send(Protocol.BuildTaskInfoRequest());
-                game.Send(Protocol.BuildMistRequest());
+                game.SendPaced(Protocol.BuildTaskInfoRequest());
+                game.SendPaced(Protocol.BuildMistRequest());
             }
             catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
             {
@@ -3978,11 +3993,11 @@ public sealed class BackendService : IDisposable
         private void HandleShelterTaskInfoReply()
         {
             var game = _game;
-            if (game is null)
+            if (game is null || !IsLinkOpen(game))
                 return;
             try
             {
-                game.Send(Protocol.BuildTaskBatchMainTaskAwardRequest());
+                game.SendPaced(Protocol.BuildTaskBatchMainTaskAwardRequest());
             }
             catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
             {
@@ -4154,6 +4169,8 @@ public sealed class BackendService : IDisposable
         private bool TryAdvanceShelterAreas(
             GameClient game, CityInfoSnapshot snapshot, CityResourceBalances balances)
         {
+            if (!IsLinkOpen(game))
+                return false;
             var areas = GrowUpShelterAreas();
             var chess = GrowUpChessboard();
             var broken = GrowUpBrokenBuildings();
@@ -4204,7 +4221,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(next.Kind switch
+                game.SendPaced(next.Kind switch
                 {
                     ShelterStepKind.FogRecord => Protocol.BuildNoviceRecord(next.Id),
                     ShelterStepKind.TaskCost => Protocol.BuildTaskCityCostRequest(next.Id),
@@ -6088,6 +6105,12 @@ public sealed class BackendService : IDisposable
                 rejected = _autoTrainRejectedArmyIds.TryGetValue(barrackId, out var rejectedIds)
                     ? new HashSet<uint>(rejectedIds)
                     : [];
+                var now = Monotonic.Now;
+                foreach (var (troopId, blockedUntil) in _autoTrainTroopBlockedUntil)
+                {
+                    if (blockedUntil > now)
+                        rejected.Add(troopId);
+                }
             }
 
             return FarmCatalog.Troops
@@ -6197,7 +6220,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(request);
+                game.SendPaced(request);
                 EmitAutoTrainState(true, collect ? "collecting" : "training",
                     collect ? $"Collecting completed troops from barrack {barrackId}." :
                         $"Training troop {armyId} in barrack {barrackId}.");
@@ -6300,27 +6323,20 @@ public sealed class BackendService : IDisposable
                 else if (!collect && errorCode == 5820)
                 {
                     _autoTrainCandidateIndexes[pending.BarrackId] = 0;
-                    _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 60;
-                    retryCollectionForBusyQueue = true;
+                    // Finished troops are collected once right away; otherwise the barracks waits for its queue.
+                    if (_autoTrainWorks.GetValueOrDefault(pending.BarrackId)?.WorkStatus == 2)
+                        retryCollectionForBusyQueue = true;
+                    else
+                        _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + BarracksBusyPauseSeconds(pending.BarrackId);
                 }
                 else if (collect && errorCode == 5820)
                 {
                     _autoTrainAcceptedWork.Remove(pending.BarrackId);
-                    var work = _autoTrainWorks.GetValueOrDefault(pending.BarrackId);
-                    var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    var retryIn = work?.WorkStatus == 1 && work.EndTime > nowUnix
-                        ? Math.Max(300, work.EndTime - nowUnix)
-                        : 300;
-                    _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + retryIn;
+                    _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + BarracksBusyPauseSeconds(pending.BarrackId);
                 }
                 else if (collect && errorCode == 5809)
                 {
-                    var work = _autoTrainWorks.GetValueOrDefault(pending.BarrackId);
-                    var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    var retryIn = work?.WorkStatus == 1 && work.EndTime > nowUnix
-                        ? Math.Max(300, work.EndTime - nowUnix)
-                        : 300;
-                    _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + retryIn;
+                    _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + BarracksBusyPauseSeconds(pending.BarrackId);
                 }
                 else if (collect)
                 {
@@ -6328,9 +6344,7 @@ public sealed class BackendService : IDisposable
                 }
                 else if (errorCode == 102 || (!collect && errorCode == 5804))
                 {
-                    if (!_autoTrainRejectedArmyIds.TryGetValue(pending.BarrackId, out var rejectedArmyIds))
-                        _autoTrainRejectedArmyIds[pending.BarrackId] = rejectedArmyIds = [];
-                    rejectedArmyIds.Add(pending.ArmyId);
+                    _autoTrainTroopBlockedUntil[pending.ArmyId] = Monotonic.Now + AutoTrainRejectedTroopBlockSeconds;
                     if (_autoTrainChoices.GetValueOrDefault(pending.BarrackId)?.ArmyId == pending.ArmyId)
                         _autoTrainChoices.Remove(pending.BarrackId);
                     var candidates = AutoTrainCandidates(
@@ -6418,9 +6432,9 @@ public sealed class BackendService : IDisposable
                 else if (!collect && errorCode == 5820)
                     Log($"Training queue for barrack {pending.BarrackId} is busy (error 5820); trying to collect troops before waiting for the queue timer.", "warn");
                 else if (collect && errorCode == 5820)
-                    Log($"Collection from barrack {pending.BarrackId} was rejected with error 5820; pausing until its queue timer ends or at least five minutes.", "warn");
+                    Log($"Collection from barrack {pending.BarrackId} was rejected with error 5820; pausing until its queue timer ends or at least thirty minutes.", "warn");
                 else if (collect && errorCode == 5809)
-                    Log($"Troops in barrack {pending.BarrackId} are not ready to collect (error 5809); pausing until the known queue end time or at least five minutes.", "warn");
+                    Log($"Troops in barrack {pending.BarrackId} are not ready to collect (error 5809); pausing until the known queue end time or at least thirty minutes.", "warn");
                 else
                     Log($"Automatic {(collect ? "collection" : "training")} for barrack {pending.BarrackId} was rejected (error {errorCode}).", "warn");
                 EmitAutoTrainState(true, "rejected", $"Server rejected {(collect ? "collection" : "training")} for barrack {pending.BarrackId} (error {errorCode}).");
@@ -6435,6 +6449,16 @@ public sealed class BackendService : IDisposable
                 if (collect)
                     _workerWake.Set();
             }
+        }
+
+        // Caller must hold _autoTrainLock. Thirty minutes, or until the known queue end when it is later.
+        private double BarracksBusyPauseSeconds(uint barrackId)
+        {
+            var work = _autoTrainWorks.GetValueOrDefault(barrackId);
+            var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            return work?.WorkStatus == 1 && work.EndTime > nowUnix
+                ? Math.Max(AutoTrainBusyPauseSeconds, work.EndTime - nowUnix + AutoTrainFinishGraceSeconds)
+                : AutoTrainBusyPauseSeconds;
         }
 
         // Caller must hold _autoTrainLock.
@@ -7576,7 +7600,7 @@ public sealed class BackendService : IDisposable
             if (!_growUpEnabled)
                 return;
             var game = _game;
-            if (game is null)
+            if (game is null || !game.IsOpen)
                 return;
 
             if (Monotonic.Now >= _growUpKingdomBuffNextRequestAt)
@@ -8316,7 +8340,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(Protocol.BuildItemUseRequest(itemUse.ItemId, itemUse.Count));
+                game.SendPaced(Protocol.BuildItemUseRequest(itemUse.ItemId, itemUse.Count));
             }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException
                                                or SocketException or InvalidOperationException)
@@ -8469,7 +8493,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(Protocol.BuildCityUpgradeRequest(recommendation.BuildingInstanceId));
+                game.SendPaced(Protocol.BuildCityUpgradeRequest(recommendation.BuildingInstanceId));
             }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException or SocketException)
             {
@@ -8648,7 +8672,7 @@ public sealed class BackendService : IDisposable
             var queueIndex = availableQueueIndex.Value;
             try
             {
-                game.Send(Protocol.BuildCityCreateBuildingRequest(buildingType, x, y, queueIndex));
+                game.SendPaced(Protocol.BuildCityCreateBuildingRequest(buildingType, x, y, queueIndex));
             }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException or SocketException)
             {
@@ -8800,7 +8824,7 @@ public sealed class BackendService : IDisposable
             {
                 try
                 {
-                    game.Send(Protocol.BuildRebuildingRequest(found.Building.Id));
+                    game.SendPaced(Protocol.BuildRebuildingRequest(found.Building.Id));
                     Log($"The server refused to place {name} (error {errorCode}); it stands as a ruin, " +
                         $"so its wrench repair was sent for instance {found.Building.Id} instead of neighbouring tiles.");
                     ScheduleGrowUp(5);
@@ -8932,9 +8956,9 @@ public sealed class BackendService : IDisposable
                 {
                     try
                     {
-                        furnitureGame.Send(Protocol.BuildNewbieKsTownFullUpgradeFurnitureRequest(
+                        furnitureGame.SendPaced(Protocol.BuildNewbieKsTownFullUpgradeFurnitureRequest(
                             furnitureBuildingId, Array.Empty<ulong>()));
-                Log($"GrowUP received error {reply.ErrorCode} for {GrowUpBuildingName(refusedType)}{requestDetails}; sent full interior-furniture upgrade round {furnitureRound} of {GrowUpFurnitureRoundsPerBuildingLimit} for building instance {furnitureBuildingId} (type {refusedType}) before retrying.", "warn");
+                        Log($"GrowUP received error {reply.ErrorCode} for {GrowUpBuildingName(refusedType)}{requestDetails}; sent full interior-furniture upgrade round {furnitureRound} of {GrowUpFurnitureRoundsPerBuildingLimit} for building instance {furnitureBuildingId} (type {refusedType}) before retrying.", "warn");
                         EmitGrowUpState(true, "upgrading_furniture",
                             $"Upgrading interior furniture for {GrowUpBuildingName(refusedType)} after server error 5202.",
                             refusedType, buildingName: GrowUpBuildingName(refusedType));
@@ -9956,7 +9980,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(Protocol.BuildItemUseRequest(manual.Id, 1, [hero.Id]));
+                game.SendPaced(Protocol.BuildItemUseRequest(manual.Id, 1, [hero.Id]));
             }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException
                                                or SocketException or InvalidOperationException)
@@ -10027,7 +10051,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(requestType == 3
+                game.SendPaced(requestType == 3
                     ? Protocol.BuildAdvanceRecruitRewardInfoRequest()
                     : Protocol.BuildHeroRecruitRequest(requestType));
             }
@@ -10196,7 +10220,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(request);
+                game.SendPaced(request);
             }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException
                                                or SocketException or InvalidOperationException)
@@ -10279,6 +10303,8 @@ public sealed class BackendService : IDisposable
         /// </summary>
         private void GrowUpRadarTick(GameClient game, bool manual = false)
         {
+            if (!IsLinkOpen(game))
+                return;
             var city = _citySnapshot;
             if (city is null || !city.Buildings.Any(building => building.Type == RadarStationBuildingType))
                 return;
@@ -10342,7 +10368,7 @@ public sealed class BackendService : IDisposable
 
             try
             {
-                game.Send(Protocol.BuildRadarRewardRequest(next.RadarId));
+                game.SendPaced(Protocol.BuildRadarRewardRequest(next.RadarId));
             }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException
                                                or SocketException or InvalidOperationException)
@@ -10394,7 +10420,7 @@ public sealed class BackendService : IDisposable
                 GrowUpRadarTick(game, manual: true);
                 Thread.Sleep(RadarManualPollMilliseconds);
             }
-            while (!_shutdown && !_giftCollectCancelRequested && _game is not null &&
+            while (!_shutdown && !_giftCollectCancelRequested && _game is not null && game.IsOpen &&
                    Monotonic.Now < deadline && RadarManualWorkLeft());
 
             lock (_growUpLock)
@@ -10416,18 +10442,19 @@ public sealed class BackendService : IDisposable
             var now = Monotonic.Now;
             lock (_growUpLock)
             {
+                var paused = now < _radarPausedUntil;
                 if (_radarRewardPending is not null || _radarAcceptPending is not null || _radarMarchInFlight)
                     return true;
-                if (_radarAwaitingTarget is { } awaited && _radarQuests.TryGetValue(awaited, out var awaitedQuest) &&
+                if (!paused && _radarAwaitingTarget is { } awaited && _radarQuests.TryGetValue(awaited, out var awaitedQuest) &&
                     awaitedQuest.IsAccepted && (awaitedQuest.TargetId == 0 || awaitedQuest.Position is null))
                     return true;
                 if (_radarQuests.Values.Any(quest => quest.IsComplete &&
                                                      now >= _radarRewardBackoffUntil.GetValueOrDefault(quest.RadarId)))
                     return true;
-                if (now >= _radarAcceptBackoffUntil && !_radarQuests.Values.Any(quest => quest.IsAccepted) &&
+                if (!paused && now >= _radarAcceptBackoffUntil && !_radarQuests.Values.Any(quest => quest.IsAccepted) &&
                     _radarQuests.Values.Any(quest => quest.Status == 0))
                     return true;
-                return _radarQuests.Values.Any(quest => quest.IsAccepted && quest.TargetId != 0 && quest.Position is not null &&
+                return !paused && _radarQuests.Values.Any(quest => quest.IsAccepted && quest.TargetId != 0 && quest.Position is not null &&
                                                         !_radarArmies.ContainsKey(quest.RadarId) &&
                                                         now >= _radarMarchBackoffUntil.GetValueOrDefault(quest.RadarId));
             }
@@ -10452,6 +10479,8 @@ public sealed class BackendService : IDisposable
             var acceptTimedOut = false;
             lock (_growUpLock)
             {
+                if (now < _radarPausedUntil)
+                    return;
                 if (_radarAcceptPending is { } pendingAccept)
                 {
                     if (now - pendingAccept.SentAt < RadarAcceptTimeoutSeconds)
@@ -10478,7 +10507,7 @@ public sealed class BackendService : IDisposable
             {
                 try
                 {
-                    game.Send(Protocol.BuildRadarAcceptRequest(radarId));
+                    game.SendPaced(Protocol.BuildRadarAcceptRequest(radarId));
                     Log($"Accepting radar quest #{radarId}…", "info");
                 }
                 catch (Exception exception) when (exception is IOException or ObjectDisposedException
@@ -10635,7 +10664,7 @@ public sealed class BackendService : IDisposable
                     $"troops {string.Join(", ", troops.Select(stack => $"{stack.TroopId} x{stack.Count}"))}.", "info");
                 try
                 {
-                    game.Send(request);
+                    game.SendPaced(request);
                 }
                 catch (Exception exception) when (exception is IOException or ObjectDisposedException
                                                    or SocketException or InvalidOperationException)
@@ -10654,6 +10683,12 @@ public sealed class BackendService : IDisposable
                 }
                 if (!reply.Success)
                 {
+                    if (reply.ErrorCode == RadarStaminaErrorCode)
+                    {
+                        PauseRadarForStamina(quest.RadarId);
+                        return;
+                    }
+
                     DeferRadarMarch(quest.RadarId, $"server error {reply.ErrorCode}");
                     return;
                 }
@@ -10665,6 +10700,14 @@ public sealed class BackendService : IDisposable
                 }
                 Log($"Radar #{quest.RadarId}: march to ({position.X},{position.Y}) accepted by the server.", "info");
             }
+        }
+
+        private void PauseRadarForStamina(ulong radarId)
+        {
+            lock (_growUpLock)
+                _radarPausedUntil = Monotonic.Now + RadarStaminaPauseSeconds;
+            Log($"Radar #{radarId}: server error {RadarStaminaErrorCode} (not enough stamina); radar work paused for " +
+                $"{RadarStaminaPauseSeconds / 60:0} min.", "warn");
         }
 
         private void DeferRadarMarch(ulong radarId, string reason)
@@ -12525,15 +12568,15 @@ public sealed class BackendService : IDisposable
             try
             {
                 CollectAllianceGifts(game, outcome);
-                if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
+                if (IsLinkOpen(game) && !_giftCollectCancelRequested)
                     CollectAllianceFortRewards(game, outcome);
-                if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
+                if (IsLinkOpen(game) && !_giftCollectCancelRequested)
                     CollectActivityRewards(game, outcome);
-                if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
+                if (IsLinkOpen(game) && !_giftCollectCancelRequested)
                     CollectMallRewards(game, outcome);
-                if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
+                if (IsLinkOpen(game) && !_giftCollectCancelRequested)
                     CollectMailRewards(game, outcome);
-                if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
+                if (IsLinkOpen(game) && !_giftCollectCancelRequested)
                     RunRadarManualPass(game, outcome);
             }
             catch (Exception exception) when (exception is IOException or SocketException
@@ -12614,7 +12657,7 @@ public sealed class BackendService : IDisposable
             }
             try
             {
-                game.Send(buildRequest());
+                game.SendPaced(buildRequest());
             }
             catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
             {
@@ -12664,6 +12707,8 @@ public sealed class BackendService : IDisposable
 
         private AllianceFortClaimResult? AwaitAllianceFortClaim(GameClient game)
         {
+            if (!IsLinkOpen(game))
+                return null;
             var completion = new TaskCompletionSource<AllianceFortClaimResult>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             lock (_allianceFortClaimLock)
@@ -16819,6 +16864,31 @@ public sealed class BackendService : IDisposable
             Log("Alliance Auto Help started; monitoring this account's alliance.");
         }
 
+        /// <summary>
+        /// Instant mode asks at once. Other modes schedule a random 150-600 ms delay so accounts that get the
+        /// same notice do not parse the list in the same millisecond. The list interval still applies.
+        /// </summary>
+        private void RequestAllianceAssistAfterNotice()
+        {
+            lock (_helpLock)
+            {
+                if (_helpMode != AllianceHelpModeInstant)
+                {
+                    if (!_helpEnabled)
+                        return;
+                    var due = Math.Max(
+                        Monotonic.Now + AllianceNoticeListMinDelay +
+                            Random.Shared.NextDouble() * (AllianceNoticeListMaxDelay - AllianceNoticeListMinDelay),
+                        _lastListRequest + HelpListIntervalSeconds());
+                    if (_helpRetryAt == 0.0 || _helpRetryAt > due)
+                        _helpRetryAt = due;
+                    return;
+                }
+            }
+
+            RequestAllianceAssistList();
+        }
+
         private void HandleAllianceAssistFrame(ushort opcode, byte[] body)
         {
             bool enabled;
@@ -16873,7 +16943,7 @@ public sealed class BackendService : IDisposable
                 // Alliance help shortens the running construction on the server: end the old wait so the city is re-read now.
                 if (HasActiveCityConstruction())
                     WakeGrowUpCityWait();
-                RequestAllianceAssistList();
+                RequestAllianceAssistAfterNotice();
                 return;
             }
 

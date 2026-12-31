@@ -29,6 +29,8 @@ public sealed class ServerClosedException : IOException
 internal sealed class GameClient : IDisposable
 {
     private readonly object _sendLock = new();
+    private readonly object _paceLock = new();
+    private double _nextPacedSendAt;
     private readonly object _recvLock = new();
     private readonly Protocol.FrameReader _reader = new();
     private readonly Queue<(ushort Opcode, byte[] Body)> _queue = new();
@@ -202,6 +204,8 @@ internal sealed class GameClient : IDisposable
 
     public void Dispose() => Close();
 
+    public bool IsOpen => Volatile.Read(ref _socket) is not null;
+
     // ---- raw frames -------------------------------------------------------
 
     public void Send(byte[] frame)
@@ -230,6 +234,27 @@ internal sealed class GameClient : IDisposable
                 throw;
             }
         }
+    }
+
+    /// <summary>
+    /// Background traffic: keeps consecutive frames on this connection roughly
+    /// 400-500 ms apart so parallel loops do not trip the server's anti-flood.
+    /// Urgent frames go through <see cref="Send"/> and are not delayed.
+    /// </summary>
+    public void SendPaced(byte[] frame)
+    {
+        double wait;
+        lock (_paceLock)
+        {
+            var now = Monotonic.Now;
+            var slot = Math.Max(now, _nextPacedSendAt);
+            _nextPacedSendAt = slot + 0.4 + Random.Shared.NextDouble() * 0.1;
+            wait = slot - now;
+        }
+
+        if (wait > 0)
+            Thread.Sleep(TimeSpan.FromSeconds(wait));
+        Send(frame);
     }
 
     /// <summary>Return the next (opcode, body); throws TimeoutException if nothing arrives.</summary>
