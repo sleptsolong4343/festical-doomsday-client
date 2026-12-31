@@ -53,6 +53,10 @@ public sealed class AutoFarmSlotPayload
     [JsonPropertyName("resource")]
     public uint Resource { get; set; }
 
+    /// <summary>Random mode: the backend picks this march's resource from the ones the account can gather.</summary>
+    [JsonPropertyName("random_resource")]
+    public bool RandomResource { get; set; }
+
     [JsonPropertyName("node_level")]
     public uint NodeLevel { get; set; }
 

@@ -1160,6 +1160,7 @@ public partial class MainWindow : Window
                         Index = index,
                         Enabled = slot.Enabled && slot.Resource is >= 1 and <= 4,
                         Resource = slot.Resource,
+                        RandomResource = slot.RandomResource,
                         NodeLevel = slot.NodeLevel > 0 ? slot.NodeLevel : castle,
                         Hero1 = slot.Hero1,
                         Hero2 = slot.Hero2,
@@ -1246,7 +1247,7 @@ public partial class MainWindow : Window
     /// Opens the Auto Collect Rewards switch: one checkbox (Alliance Gift
     /// Collect) and Apply. Applying sends the global gift_collect_set
     /// command; the backend persists it and collects rewards on every
-    /// connected account every 30 minutes, one account at a time.
+    /// connected account on its own 8-hour timer, one account at a time.
     /// </summary>
     private void AutoCollectRewards_Click(object sender, RoutedEventArgs e)
     {

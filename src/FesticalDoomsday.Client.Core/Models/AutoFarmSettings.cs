@@ -11,6 +11,9 @@ public sealed class AutoFarmSlotPlan
     /// <summary>The game's resource type: 1 food, 2 wood, 3 steel, 4 oil.</summary>
     public uint Resource { get; set; } = 1;
 
+    /// <summary>Random mode: every march picks its resource from the ones the account can gather.</summary>
+    public bool RandomResource { get; set; }
+
     /// <summary>The level of the farm this slot goes to; 0 means "same as the castle".</summary>
     public uint NodeLevel { get; set; }
 
@@ -103,9 +106,10 @@ public sealed class AutoFarmSettings
 
     /// <summary>
     /// Assigns farm resources from the group picker. A fixed mode ("food",
-    /// "wood", "steel", "oil") sets every slot. "random" spreads the four
-    /// resources across slots, shifted by <paramref name="accountIndex"/> so
-    /// neighbouring accounts gather different mixes; the last slot picks one at random.
+    /// "wood", "steel", "oil") sets every slot and clears the random flag. "random"
+    /// sets the flag so the backend picks a resource for each march; the
+    /// initial values spread the four resources across slots, shifted by
+    /// <paramref name="accountIndex"/>, as a visible starting point.
     /// </summary>
     /// <returns>False when the mode is not recognised; nothing is changed.</returns>
     public bool ApplyFarmResourceMode(string mode, int accountIndex)
@@ -124,6 +128,7 @@ public sealed class AutoFarmSettings
 
         for (var index = 0; index < Slots.Count; index++)
         {
+            Slots[index].RandomResource = fixedResource == 0;
             if (fixedResource != 0)
                 Slots[index].Resource = fixedResource;
             else if (index < 4)

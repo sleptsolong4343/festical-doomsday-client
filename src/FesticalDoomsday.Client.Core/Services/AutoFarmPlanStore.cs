@@ -160,6 +160,7 @@ public sealed class AutoFarmPlanStore
 
                     slot.Enabled = stored.Enabled;
                     slot.Resource = stored.Resource == 0 ? 1 : stored.Resource;
+                    slot.RandomResource = stored.RandomResource;
                     slot.NodeLevel = stored.NodeLevel;
                     slot.Hero1 = stored.Hero1;
                     slot.Hero2 = stored.Hero2;
@@ -256,6 +257,7 @@ public sealed class AutoFarmPlanStore
                 ["index"] = index,
                 ["enabled"] = slot.Enabled,
                 ["resource"] = slot.Resource,
+                ["random_resource"] = slot.RandomResource,
                 ["node_level"] = slot.NodeLevel,
                 ["hero1"] = slot.Hero1,
                 ["hero2"] = slot.Hero2,
@@ -312,6 +314,9 @@ public sealed class AutoFarmPlanStore
 
         [JsonPropertyName("resource")]
         public uint Resource { get; set; } = 1;
+
+        [JsonPropertyName("random_resource")]
+        public bool RandomResource { get; set; }
 
         [JsonPropertyName("node_level")]
         public uint NodeLevel { get; set; }

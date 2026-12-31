@@ -1558,6 +1558,7 @@ public sealed class TelegramControlBotService : BackgroundService
         // "auto" rotates food/wood/steel/oil across slots so one account gathers every resource type.
         for (var index = 0; index < settings.Slots.Count; index++)
         {
+            settings.Slots[index].RandomResource = false;
             settings.Slots[index].Resource = resource switch
             {
                 "food" => 1u,

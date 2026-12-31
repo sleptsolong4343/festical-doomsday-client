@@ -168,8 +168,8 @@ static void PrintHelp()
         queue, one technology at a time) and "heroes": true (feed EXP manuals
         to heroes), reporting progress as growup_state events.
         gift_collect_set takes "enabled" and toggles the fleet-wide reward
-        collection (alliance gifts, activity rewards and shop rewards every
-        30 minutes on every connected account, one at a time).
+        collection (alliance gifts, activity rewards and shop rewards on each
+        connected account, on its own 8-hour timer, one account at a time).
         auto_connect_set takes "enabled" and toggles the fleet-wide Auto
         Connect (off by default): while it is on, every account that goes
         offline, for any reason, is connected again right away; a failed

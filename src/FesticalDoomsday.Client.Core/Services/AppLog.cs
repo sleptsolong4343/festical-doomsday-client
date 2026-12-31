@@ -66,8 +66,8 @@ public static class AppLog
 
     /// <summary>
     /// The persisted Auto Collect Rewards switch (collect alliance gifts,
-    /// activity rewards and shop rewards every 30 minutes on every connected
-    /// account). The backend seeds its scheduler from this at startup.
+    /// activity rewards and shop rewards on every connected account, each on
+    /// its own 8-hour timer). The backend seeds its scheduler from this at startup.
     /// </summary>
     public static bool GiftCollectEnabled
     {

@@ -60,6 +60,9 @@ internal sealed class BackendCommand
     /// <summary>Generation token of an internal fleet reward-collection command (0 = not a collect command).</summary>
     public int GiftCollectGeneration { get; init; }
 
+    /// <summary>True when the collect command comes from a manual press: only then does it run the radar pass.</summary>
+    public bool GiftCollectRadar { get; init; }
+
     /// <summary>Generation token of an internal fleet alliance-technology donation command (0 = not a donation command).</summary>
     public int AllianceTechGeneration { get; init; }
 
@@ -251,16 +254,23 @@ public sealed class BackendService : IDisposable
     private bool _disposed;
 
     // ---- fleet reward collection (Auto Collect Rewards) ---------------------
-    // One scheduler thread for the whole fleet: every GiftCollectInterval it
-    // walks the connected accounts one by one (never burst-collecting every
-    // account at once) and waits for each account's collect sequence to
-    // finish before moving to the next.
-    private const double GiftCollectIntervalSeconds = 1800;
+    // One scheduler thread for the whole fleet, but every account has its own
+    // timer: the first connect schedules it 2-480 minutes ahead, and each
+    // successful collect pushes it to 8 hours plus 0-30 minutes. The thread
+    // runs one account's collect at a time, never two at once.
+    private const double GiftCollectPeriodSeconds = 8 * 3600;
+    private const double GiftCollectJitterMaxSeconds = 30 * 60;
+    private const double GiftCollectFirstDelayMinSeconds = 2 * 60;
+    private const double GiftCollectFirstDelayMaxSeconds = 480 * 60;
+    private const double GiftCollectRetrySeconds = 300;
     private readonly object _giftCollectLock = new();
     private volatile bool _giftCollectEnabled;
     private volatile bool _giftCollectStop = true;
     private int _giftCollectGeneration;
-    private double _giftCollectNextRunAt;
+    // Next due time (Monotonic.Now based) for each account.
+    private readonly Dictionary<string, double> _giftCollectDueAt = new(StringComparer.Ordinal);
+    // Accounts whose next pass comes from a manual press: only those run the radar pass.
+    private readonly HashSet<string> _giftCollectManual = new(StringComparer.Ordinal);
     private Thread? _giftCollectThread;
     private readonly ManualResetEventSlim _giftCollectWake = new(false);
 
@@ -335,10 +345,7 @@ public sealed class BackendService : IDisposable
         }
 
         lock (_giftCollectLock)
-        {
             _giftCollectEnabled = AppLog.GiftCollectEnabled;
-            _giftCollectNextRunAt = Monotonic.Now + (AppLog.GiftCollectEnabled ? 30 : GiftCollectIntervalSeconds);
-        }
         EnsureGiftCollectWorker();
 
         lock (_allianceTechLock)
@@ -574,7 +581,7 @@ public sealed class BackendService : IDisposable
                 return account;
             account = new Account(accountId, Emit, () =>
             {
-                GiftCollectNoteAccountConnected();
+                GiftCollectNoteAccountConnected(accountId);
                 AllianceTechNoteAccountConnected();
             }, _connectGate);
             // An account that first shows up while Auto Connect is on must
@@ -632,12 +639,22 @@ public sealed class BackendService : IDisposable
 
     private void SetGiftCollectEnabled(bool enabled)
     {
+        // A manual enable runs the pass now on every connected account, radar included.
+        var connected = enabled ? ConnectedAccountIds() : new List<string>();
         lock (_giftCollectLock)
         {
             _giftCollectEnabled = enabled;
             _giftCollectGeneration++;
-            if (enabled)
-                _giftCollectNextRunAt = Monotonic.Now + 10;
+            if (!enabled)
+                _giftCollectDueAt.Clear();
+            foreach (var accountId in connected)
+            {
+                _giftCollectDueAt[accountId] = Monotonic.Now + 10;
+                _giftCollectManual.Add(accountId);
+            }
+
+            if (!enabled)
+                _giftCollectManual.Clear();
         }
 
         if (!enabled)
@@ -655,20 +672,20 @@ public sealed class BackendService : IDisposable
         {
             ["level"] = "info",
             ["message"] = enabled
-                ? "Auto Collect Rewards enabled: rewards will be collected on every connected account every 30 minutes."
+                ? "Auto Collect Rewards enabled: each account collects on its own 8-hour timer (first run 2-480 minutes after it connects); enabling runs a pass now on connected accounts."
                 : "Auto Collect Rewards disabled."
         });
     }
 
-    private void GiftCollectNoteAccountConnected()
+    private void GiftCollectNoteAccountConnected(string accountId)
     {
         if (!_giftCollectEnabled)
             return;
         lock (_giftCollectLock)
         {
-            var due = Monotonic.Now + 10;
-            if (due < _giftCollectNextRunAt)
-                _giftCollectNextRunAt = due;
+            // Only the first connect schedules the account; reconnects keep its 8-hour cadence.
+            if (!_giftCollectDueAt.ContainsKey(accountId))
+                _giftCollectDueAt[accountId] = Monotonic.Now + RandomGiftCollectFirstDelay();
         }
 
         _giftCollectWake.Set();
@@ -687,52 +704,90 @@ public sealed class BackendService : IDisposable
     {
         while (!_giftCollectStop)
         {
+            string? accountId = null;
+            var generation = 0;
             try
             {
-                double waitSeconds;
-                bool enabled;
+                var connected = ConnectedAccountIds();
+                double dueInSeconds = -1;
+                var radar = false;
                 lock (_giftCollectLock)
                 {
-                    enabled = _giftCollectEnabled;
-                    if (!enabled)
+                    generation = _giftCollectGeneration;
+                    if (_giftCollectEnabled)
+                        accountId = NextGiftCollectAccount(connected, out dueInSeconds);
+                    if (accountId is null || dueInSeconds > 0)
                     {
-                        // Park until toggled. Resetting under the same lock the
-                        // toggle takes for its state change (it Sets the event
-                        // right after) means no wake-up can be lost — and the
-                        // manual-reset event does not stay perpetually set,
-                        // which would make Wait() return instantly and spin
-                        // this thread while collection is off.
+                        // Park until the next due time, or until a connect/toggle wakes us.
+                        // Resetting under the same lock the wake-ups take means none is lost.
                         _giftCollectWake.Reset();
-                        waitSeconds = -1;
                     }
                     else
                     {
-                        waitSeconds = _giftCollectNextRunAt - Monotonic.Now;
-                        if (waitSeconds > 0)
-                            _giftCollectWake.Reset();
+                        radar = _giftCollectManual.Remove(accountId);
                     }
                 }
 
-                if (!enabled)
+                if (accountId is null)
                 {
                     _giftCollectWake.Wait();
                     continue;
                 }
 
-                if (waitSeconds > 0)
+                if (dueInSeconds > 0)
                 {
-                    _giftCollectWake.Wait(TimeSpan.FromSeconds(waitSeconds));
+                    _giftCollectWake.Wait(TimeSpan.FromSeconds(dueInSeconds));
                     continue;
                 }
 
-                RunGiftCollectPass();
+                var account = FindAccount(accountId);
+                if (account is null || !account.IsConnected)
+                {
+                    // Went offline after the snapshot; it is picked up again once it reconnects.
+                    _giftCollectWake.Wait(TimeSpan.FromSeconds(1));
+                    continue;
+                }
+
+                Emit("gift_collect_state", null, new JsonObject
+                {
+                    ["enabled"] = true,
+                    ["state"] = "running",
+                    ["account"] = accountId
+                });
+
+                var collected = account.EnqueueGiftCollectPass(generation, radar) is not null;
                 lock (_giftCollectLock)
-                    _giftCollectNextRunAt = Monotonic.Now + GiftCollectIntervalSeconds;
+                {
+                    if (generation == _giftCollectGeneration)
+                    {
+                        _giftCollectDueAt[accountId] = Monotonic.Now
+                            + (collected ? NextGiftCollectDelay() : GiftCollectRetrySeconds);
+                        // A failed manual pass keeps its radar request for the retry.
+                        if (!collected && radar)
+                            _giftCollectManual.Add(accountId);
+                    }
+                }
+
+                Emit("gift_collect_state", null, new JsonObject
+                {
+                    ["enabled"] = _giftCollectEnabled,
+                    ["state"] = "completed",
+                    ["account"] = accountId,
+                    ["collected_accounts"] = collected ? 1 : 0,
+                    ["skipped_accounts"] = 0,
+                    ["failed_accounts"] = collected ? 0 : 1
+                });
+
+                if (collected)
+                {
+                    // Human-like pacing: never run two accounts back to back in the same second.
+                    _giftCollectWake.Wait(TimeSpan.FromSeconds(1 + Random.Shared.NextDouble() * 4));
+                }
             }
             catch (Exception exception)
             {
                 // A bad pass must never kill the scheduler thread. Push the
-                // next attempt out instead of retrying in a hot loop.
+                // account's next attempt out instead of retrying in a hot loop.
                 try
                 {
                     Emit("log", null, new JsonObject
@@ -747,9 +802,8 @@ public sealed class BackendService : IDisposable
 
                 lock (_giftCollectLock)
                 {
-                    var retryAt = Monotonic.Now + 60;
-                    if (_giftCollectNextRunAt < retryAt)
-                        _giftCollectNextRunAt = retryAt;
+                    if (accountId is not null && generation == _giftCollectGeneration)
+                        _giftCollectDueAt[accountId] = Monotonic.Now + GiftCollectRetrySeconds;
                 }
 
                 Thread.Sleep(5000);
@@ -757,82 +811,38 @@ public sealed class BackendService : IDisposable
         }
     }
 
-    private void RunGiftCollectPass()
+    private List<string> ConnectedAccountIds()
     {
-        int generation;
-        lock (_giftCollectLock)
-            generation = _giftCollectGeneration;
-
-        Emit("gift_collect_state", null, new JsonObject
-        {
-            ["enabled"] = true,
-            ["state"] = "running"
-        });
-
         List<Account> accounts;
         lock (_accountsLock)
             accounts = _accounts.Values.ToList();
-        accounts.Sort((left, right) => string.Compare(left.Id, right.Id, StringComparison.Ordinal));
+        return accounts.Where(account => account.IsConnected).Select(account => account.Id).ToList();
+    }
 
-        var collectedAccounts = 0;
-        var skipped = 0;
-        var failed = 0;
-        foreach (var account in accounts)
+    // Caller holds _giftCollectLock.
+    private string? NextGiftCollectAccount(List<string> connected, out double dueInSeconds)
+    {
+        string? next = null;
+        var earliest = double.MaxValue;
+        foreach (var accountId in connected)
         {
-            if (_giftCollectStop || !_giftCollectEnabled)
-                break;
-            lock (_giftCollectLock)
+            if (_giftCollectDueAt.TryGetValue(accountId, out var due) && due < earliest)
             {
-                if (generation != _giftCollectGeneration)
-                    break;
-            }
-
-            // The snapshot may hold an account that was removed meanwhile;
-            // never queue work onto a profile that is gone.
-            if (!ReferenceEquals(FindAccount(account.Id), account) || !account.IsConnected)
-            {
-                skipped++;
-                continue;
-            }
-
-            Account.GiftCollectOutcome? outcome;
-            try
-            {
-                outcome = account.EnqueueGiftCollect(generation);
-            }
-            catch (Exception exception)
-            {
-                failed++;
-                Emit("log", null, new JsonObject
-                {
-                    ["level"] = "warn",
-                    ["message"] = $"Reward collection failed for {account.Id}: {exception.Message}"
-                });
-                continue;
-            }
-
-            if (outcome is null)
-            {
-                failed++;
-            }
-            else
-            {
-                collectedAccounts++;
-                // Human-like pacing between accounts: never burst every
-                // account in the same second.
-                _giftCollectWake.Wait(TimeSpan.FromSeconds(1 + Random.Shared.NextDouble() * 4));
+                earliest = due;
+                next = accountId;
             }
         }
 
-        Emit("gift_collect_state", null, new JsonObject
-        {
-            ["enabled"] = _giftCollectEnabled,
-            ["state"] = "completed",
-            ["collected_accounts"] = collectedAccounts,
-            ["skipped_accounts"] = skipped,
-            ["failed_accounts"] = failed
-        });
+        dueInSeconds = next is null ? -1 : earliest - Monotonic.Now;
+        return next;
     }
+
+    private static double RandomGiftCollectFirstDelay() =>
+        GiftCollectFirstDelayMinSeconds
+        + Random.Shared.NextDouble() * (GiftCollectFirstDelayMaxSeconds - GiftCollectFirstDelayMinSeconds);
+
+    private static double NextGiftCollectDelay() =>
+        GiftCollectPeriodSeconds + Random.Shared.NextDouble() * GiftCollectJitterMaxSeconds;
 
     // ---- fleet transport -----------------------------------------------------
 
@@ -1865,7 +1875,7 @@ public sealed class BackendService : IDisposable
         private const double RadarManualPassSeconds = 60;
         // Server error for a march the hero cannot take (not enough stamina); accept and march work pause for an hour.
         private const int RadarStaminaErrorCode = 5007;
-        private const double RadarStaminaPauseSeconds = 3600;
+        private const double RadarStaminaPauseSeconds = 30 * 60;
         private const int RadarManualPollMilliseconds = 500;
         private sealed record RadarArmy(ulong Hero1, ulong Hero2, IReadOnlyList<(uint TroopId, ulong Count)> Troops);
         // hero id -> star (rank) at which the server reported the level cap; cleared on rank-up or session reset.
@@ -1908,6 +1918,7 @@ public sealed class BackendService : IDisposable
         private const double AutoTrainRetryIntervalSeconds = 90;
         private const double AutoTrainBusyPauseSeconds = 30 * 60;
         private const double AutoTrainRejectedTroopBlockSeconds = 90 * 60;
+        private const double AutoTrainBarrackBlockSeconds = 60 * 60;
         private const double AutoTrainFinishGraceSeconds = 2;
         private const double AutoTrainReplyTimeoutSeconds = 30;
         private static readonly IReadOnlyDictionary<uint, uint> AutoTrainBuildingTroopTypes = new Dictionary<uint, uint>
@@ -1917,13 +1928,27 @@ public sealed class BackendService : IDisposable
             [1036] = 3,
             [1037] = 4
         };
+        // Per troop type: the tier-1 and tier-2 unit IDs. Only these two tiers are ever trained.
+        private static readonly IReadOnlyDictionary<uint, (uint Tier1, uint Tier2)> AutoTrainTierTroopIds = new Dictionary<uint, (uint Tier1, uint Tier2)>
+        {
+            [1] = (101, 102),
+            [2] = (111, 112),
+            [3] = (121, 122),
+            [4] = (131, 132)
+        };
+        private static readonly TimeSpan AutoTrainTier1FallbackDuration = TimeSpan.FromDays(5);
         private readonly object _autoTrainLock = new();
         private readonly Dictionary<uint, TrainWorkRecord> _autoTrainWorks = new();
         private readonly Dictionary<uint, double> _autoTrainNextActionAt = new();
         private readonly Dictionary<uint, int> _autoTrainCandidateIndexes = new();
         private readonly Dictionary<uint, HashSet<uint>> _autoTrainRejectedArmyIds = new();
-        // Troops the server refused with error 102 or 5804: skipped until this monotonic time.
+        // Troops the server refused with error 102: skipped until this monotonic time.
         private readonly Dictionary<uint, double> _autoTrainTroopBlockedUntil = new();
+        // Barracks whose tier-2 unit is not researched in the lab (error 5804): only tier 1 is trained until this UTC time.
+        // Not cleared by stop/start or disconnect, so the fallback holds for the life of the process.
+        private readonly Dictionary<uint, DateTime> _autoTrainTier1OnlyUntilUtc = new();
+        // Barracks whose basic unit was refused (error 102 or 5804): no automatic training there until this monotonic time.
+        private readonly Dictionary<uint, double> _autoTrainBarrackBlockedUntil = new();
         private readonly Dictionary<uint, AutoTrainChoice> _autoTrainChoices = new();
         private readonly Dictionary<uint, AutoTrainCapacityLimit> _autoTrainCapacityLimits = new();
         private readonly Dictionary<uint, AutoTrainAccepted> _autoTrainAccepted = new();
@@ -2221,6 +2246,8 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<(uint Resource, uint Level), FarmMapSearchPending> _farmMapSearchPending = new();
         // Auto-level step-down per slot, valid only for the castle level it was learned at.
         private readonly Dictionary<int, (uint CastleLevel, uint Level)> _farmAutoSearchLevel = new();
+        // Random resource mode: the resource a slot's next march gathers; released when that march is sent.
+        private readonly Dictionary<int, uint> _farmRandomResourcePicks = new();
         private int _farmLastSyncCollectNodeCount;
         private JsonObject _farmLastSyncKinds = new();
         private DateTime _farmWaitingMapSinceUtc = DateTime.MinValue;
@@ -2488,7 +2515,7 @@ public sealed class BackendService : IDisposable
                     HandleFarmWatchdogReconnect(command.FarmWatchdogGeneration, command.FarmWatchdogAttempt);
                     break;
                 case "gift_collect":
-                    HandleGiftCollect(command.GiftCollectGeneration);
+                    HandleGiftCollect(command.GiftCollectGeneration, command.GiftCollectRadar);
                     break;
                 case "alliance_tech_donate":
                     HandleAllianceTechDonate(command.AllianceTechGeneration, command.Count);
@@ -6013,6 +6040,10 @@ public sealed class BackendService : IDisposable
                         break;
                     }
 
+                    // A barracks paused after error 102 or 5804 on its basic unit is skipped for training; collection still runs.
+                    if (_autoTrainBarrackBlockedUntil.GetValueOrDefault(barrackId) > now)
+                        continue;
+
                     selectedBarrack = barrackId;
                     selectedTroopType = barrack.TroopType;
                     break;
@@ -6027,13 +6058,15 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
-            if (TryGetVerifiedTrainChoice(selectedBarrack) is { } verified)
+            var candidates = AutoTrainCandidates(selectedBarrack, selectedTroopType);
+            // A verified troop is reused only while it is the preferred candidate, so tier 2 is re-probed when it is due again.
+            if (TryGetVerifiedTrainChoice(selectedBarrack) is { } verified &&
+                candidates.Count > 0 && candidates[0].Id == verified.ArmyId)
             {
                 TrySendAutoTrain(selectedBarrack, collect: false, armyId: verified.ArmyId);
                 return;
             }
 
-            var candidates = AutoTrainCandidates(selectedBarrack, selectedTroopType);
             int candidateIndex;
             lock (_autoTrainLock)
                 candidateIndex = _autoTrainCandidateIndexes.GetValueOrDefault(selectedBarrack);
@@ -6097,9 +6130,20 @@ public sealed class BackendService : IDisposable
             return null;
         }
 
+        private static bool IsAutoTrainTier2(uint troopType, uint armyId) =>
+            AutoTrainTierTroopIds.TryGetValue(troopType, out var tiers) && tiers.Tier2 == armyId;
+
+        private static bool IsAutoTrainTier1(uint troopType, uint armyId) =>
+            AutoTrainTierTroopIds.TryGetValue(troopType, out var tiers) && tiers.Tier1 == armyId;
+
+        // Tier 2 first, tier 1 as the fallback. A barracks with an unresearched tier 2 trains only tier 1 until its lock expires.
         private IReadOnlyList<FarmTroopDefinition> AutoTrainCandidates(uint barrackId, uint troopType)
         {
+            if (!AutoTrainTierTroopIds.TryGetValue(troopType, out var tiers))
+                return Array.Empty<FarmTroopDefinition>();
+
             HashSet<uint> rejected;
+            bool tier1Only;
             lock (_autoTrainLock)
             {
                 rejected = _autoTrainRejectedArmyIds.TryGetValue(barrackId, out var rejectedIds)
@@ -6111,13 +6155,14 @@ public sealed class BackendService : IDisposable
                     if (blockedUntil > now)
                         rejected.Add(troopId);
                 }
+                tier1Only = _autoTrainTier1OnlyUntilUtc.TryGetValue(barrackId, out var until) && until > DateTime.UtcNow;
             }
 
-            return FarmCatalog.Troops
-                .Where(troop => troop.Type == troopType && troop.Series == 1 && !rejected.Contains(troop.Id))
-                .GroupBy(troop => troop.Rank)
-                .Select(group => group.OrderBy(troop => troop.Id).First())
-                .OrderByDescending(troop => troop.Rank)
+            var troopIds = tier1Only ? new[] { tiers.Tier1 } : new[] { tiers.Tier2, tiers.Tier1 };
+            return troopIds
+                .Where(troopId => !rejected.Contains(troopId))
+                .Select(troopId => FarmCatalog.Troop(troopId))
+                .OfType<FarmTroopDefinition>()
                 .ToArray();
         }
 
@@ -6279,6 +6324,8 @@ public sealed class BackendService : IDisposable
 
             AutoTrainPending? pending;
             var retryCollectionForBusyQueue = false;
+            var tier1Fallback = false;
+            var barrackBlocked = false;
             TrainWorkRecord? collectedWork = null;
             lock (_autoTrainLock)
             {
@@ -6341,6 +6388,25 @@ public sealed class BackendService : IDisposable
                 else if (collect)
                 {
                     _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 60;
+                }
+                else if (!collect && errorCode == 5804 &&
+                         IsAutoTrainTier2(AutoTrainBarrackTroopType(pending.BarrackId), pending.ArmyId))
+                {
+                    // Tier 2 is not researched in the lab: train tier 1 here for five days without re-checking tier 2.
+                    _autoTrainTier1OnlyUntilUtc[pending.BarrackId] = DateTime.UtcNow + AutoTrainTier1FallbackDuration;
+                    _autoTrainChoices.Remove(pending.BarrackId);
+                    _autoTrainCandidateIndexes[pending.BarrackId] = 0;
+                    _autoTrainNextActionAt[pending.BarrackId] = Monotonic.Now + 2;
+                    tier1Fallback = true;
+                }
+                else if (!collect && (errorCode == 102 || errorCode == 5804) &&
+                         IsAutoTrainTier1(AutoTrainBarrackTroopType(pending.BarrackId), pending.ArmyId))
+                {
+                    // The basic unit was refused too, so the whole barracks pauses for an hour instead of retrying.
+                    _autoTrainBarrackBlockedUntil[pending.BarrackId] = Monotonic.Now + AutoTrainBarrackBlockSeconds;
+                    _autoTrainChoices.Remove(pending.BarrackId);
+                    _autoTrainCandidateIndexes[pending.BarrackId] = 0;
+                    barrackBlocked = true;
                 }
                 else if (errorCode == 102 || (!collect && errorCode == 5804))
                 {
@@ -6423,8 +6489,12 @@ public sealed class BackendService : IDisposable
                     else
                         Log($"Automatic training for barrack {pending.BarrackId}, troop {pending.ArmyId} was rejected with error 5819 even at batch 1; retaining that troop and batch limit until the next scheduled check.", "warn");
                 }
+                else if (tier1Fallback)
+                    Log($"Automatic training for barrack {pending.BarrackId}: tier-2 troop {pending.ArmyId} is not researched (error 5804); training tier 1 for five days.", "warn");
+                else if (barrackBlocked)
+                    Log($"Automatic training for barrack {pending.BarrackId}: basic troop {pending.ArmyId} was rejected (error {errorCode}); this barrack is paused for sixty minutes.", "warn");
                 else if (!collect && errorCode == 5804)
-                    Log($"Automatic training for barrack {pending.BarrackId} rejected troop {pending.ArmyId} (error 5804); trying a lower available tier next.", "warn");
+                    Log($"Automatic training for barrack {pending.BarrackId} rejected troop {pending.ArmyId} (error 5804); trying another troop.", "warn");
                 else if (!collect && errorCode == 5814)
                     Log($"Automatic training for barrack {pending.BarrackId} rejected a locked troop tier (error 5814); trying an available basic tier next.", "warn");
                 else if (!collect && errorCode == 102)
@@ -10297,9 +10367,10 @@ public sealed class BackendService : IDisposable
 
         /// <summary>
         /// Collects finished Radar Station quests once per 12-hour UTC cycle (00:00 and 12:00 UTC) and every
-        /// ten minutes during the rotation window. When no reward is pending, it also accepts an available radar
-        /// quest and sends a free march to its point (see RunRadarArmyWork). A manual pass (gift collect button)
-        /// passes manual: true to ignore the 12-hour cycle and the rotation window.
+        /// ten minutes, but only while the account's GrowUP rotation window is open. When no reward is pending,
+        /// it also accepts an available radar quest and sends a free march to its point (see RunRadarArmyWork).
+        /// A manual pass (gift collect button) passes manual: true to run now, ignoring the 12-hour cycle and the
+        /// rotation window.
         /// </summary>
         private void GrowUpRadarTick(GameClient game, bool manual = false)
         {
@@ -10334,7 +10405,8 @@ public sealed class BackendService : IDisposable
                 var rotationDue = _growUpRotationWindow && now >= _radarRotationCheckAt;
                 // A radar accept or a newly targeted quest is followed up only while the rotation window is open.
                 var followUpDue = _radarWorkRequested && _growUpRotationWindow;
-                collecting = !waiting && (manual || cycleDue || rotationDue || followUpDue);
+                // Automatic radar work needs the rotation window; idle GrowUP accounts never start it.
+                collecting = !waiting && (manual || (_growUpRotationWindow && (cycleDue || rotationDue || followUpDue)));
                 if (collecting)
                 {
                     if (rotationDue)
@@ -12506,7 +12578,10 @@ public sealed class BackendService : IDisposable
         /// <summary>Ask an in-flight gift-collect pass to stop between steps.</summary>
         internal void CancelGiftCollectPass() => _giftCollectCancelRequested = true;
 
-        internal GiftCollectOutcome? EnqueueGiftCollect(int generation)
+        internal GiftCollectOutcome? EnqueueGiftCollect(int generation) =>
+            EnqueueGiftCollectPass(generation, radar: true);
+
+        internal GiftCollectOutcome? EnqueueGiftCollectPass(int generation, bool radar)
         {
             var completion = new TaskCompletionSource<GiftCollectOutcome>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
@@ -12538,7 +12613,8 @@ public sealed class BackendService : IDisposable
             {
                 Action = "gift_collect",
                 Account = Id,
-                GiftCollectGeneration = generation
+                GiftCollectGeneration = generation,
+                GiftCollectRadar = radar
             });
             if (!completion.Task.Wait(TimeSpan.FromSeconds(300)))
             {
@@ -12554,7 +12630,7 @@ public sealed class BackendService : IDisposable
             return completion.Task.Result;
         }
 
-        private void HandleGiftCollect(int generation)
+        private void HandleGiftCollect(int generation, bool radar)
         {
             var outcome = new GiftCollectOutcome();
             var game = _game;
@@ -12576,7 +12652,7 @@ public sealed class BackendService : IDisposable
                     CollectMallRewards(game, outcome);
                 if (IsLinkOpen(game) && !_giftCollectCancelRequested)
                     CollectMailRewards(game, outcome);
-                if (IsLinkOpen(game) && !_giftCollectCancelRequested)
+                if (radar && IsLinkOpen(game) && !_giftCollectCancelRequested)
                     RunRadarManualPass(game, outcome);
             }
             catch (Exception exception) when (exception is IOException or SocketException
@@ -14221,6 +14297,26 @@ public sealed class BackendService : IDisposable
             return matches == 1 ? sole : null;
         }
 
+        // Keeps the pick until the march is sent, so the map search it started keeps its cache key.
+        private uint PickRandomFarmResourceLocked(int slotIndex, uint castleLevel, uint fallback)
+        {
+            var candidates = new List<uint> { FarmCatalog.FoodType, FarmCatalog.WoodType };
+            if (castleLevel >= 7)
+                candidates.Add(FarmCatalog.SteelType);
+            if (castleLevel >= 10)
+                candidates.Add(FarmCatalog.OilType);
+            candidates.RemoveAll(type => FarmCatalog.MaxNodeLevel(type) == 0);
+            if (candidates.Count == 0)
+                return fallback;
+
+            if (_farmRandomResourcePicks.TryGetValue(slotIndex, out var picked) && candidates.Contains(picked))
+                return picked;
+
+            picked = candidates[Random.Shared.Next(candidates.Count)];
+            _farmRandomResourcePicks[slotIndex] = picked;
+            return picked;
+        }
+
         private void DispatchFarmSlot(GameClient game, AutoFarmSlotPayload slot)
         {
             WorldEntity? target;
@@ -14235,6 +14331,8 @@ public sealed class BackendService : IDisposable
                 castleY = _farmCastleY;
                 regionId = _farmRegionId;
                 castleLevel = _farmPlan?.CastleLevel ?? 0;
+                if (slot.RandomResource)
+                    slot.Resource = PickRandomFarmResourceLocked(slot.Index, castleLevel, slot.Resource);
                 nodeLevel = ResolveFarmNodeLevel(slot, castleLevel);
                 if (slot.NodeLevel == 0 && _farmAutoSearchLevel.TryGetValue(slot.Index, out var fallenLevel) &&
                     fallenLevel.CastleLevel == castleLevel && fallenLevel.Level < nodeLevel)
@@ -14858,6 +14956,7 @@ public sealed class BackendService : IDisposable
                     lock (_farmLock)
                     {
                         _farmTargets.NoteDispatchAccepted(slot.Index);
+                        _farmRandomResourcePicks.Remove(slot.Index);
                         _farmMarchCompositions[slot.Index] = dispatchedSlot;
                         _farmLastIssueUtc.Remove(slot.Index);
                         _farmHumanSimDispatchAt.Remove(slot.Index);

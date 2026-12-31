@@ -1224,6 +1224,7 @@ public sealed class AutoFarmWindow : AccountWindow
                 throw new FormatException(Localizer.Instance["AutoFarmChooseResource"]);
             _plan.Enabled = _enabled.IsChecked == true;
             _plan.Resource = resource;
+            _plan.RandomResource = false;
             _plan.NodeLevel = Parse<uint>(_level, Localizer.Instance["AutoFarmNodeLevel"]);
             _plan.VehicleId = 0;
             _plan.TroopId = 0;

@@ -1322,6 +1322,7 @@ public partial class AutoFarmWindow : Window
     {
         var slot = Plan.Slots[index];
         slot.Resource = resource;
+        slot.RandomResource = false;
         if (slot.NodeLevel > FarmCatalog.MaxNodeLevel(resource))
             slot.NodeLevel = 0;
         foreach (var (type, pick) in _slots[index].Resources)
@@ -1527,6 +1528,7 @@ public partial class AutoFarmWindow : Window
             var to = target.Slots[index];
             to.Enabled = from.Enabled;
             to.Resource = from.Resource;
+            to.RandomResource = from.RandomResource;
             to.NodeLevel = from.NodeLevel;
             to.Hero1 = from.Hero1;
             to.Hero2 = from.Hero2;
