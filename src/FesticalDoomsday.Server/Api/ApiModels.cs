@@ -66,8 +66,6 @@ public sealed class GrowUpStartRequest
 {
     public string? Account { get; init; }
     public string? Mode { get; init; }
-    public bool? Research { get; init; }
-    public bool? Heroes { get; init; }
     public bool? UseBagResources { get; init; }
 }
 

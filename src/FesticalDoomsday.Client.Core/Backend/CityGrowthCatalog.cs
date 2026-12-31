@@ -187,12 +187,23 @@ public static class CityGrowthPlanner
 {
     public const uint CastleBuildingType = 1000;
 
+    // Headquarters follows the AB5 rule set, where level 3 needs Barricades (1002) at level 2.
+    public const uint CastleAbNumber = 5;
+
+    public static CityBuildingLevelRule? FindRule(CityGrowthCatalog catalog, uint buildingId, uint level) =>
+        buildingId == CastleBuildingType
+            ? catalog.Find(buildingId, level, CastleAbNumber)
+            : catalog.Find(buildingId, level);
+
     // Lookout Tower level 2+ needs item 40170, which only becomes available
     // from Headquarters level 16; below that the tower is skipped.
     public const uint LookoutTowerBuildingType = 1013;
     public const uint LookoutTowerItemType = 2;
     public const uint LookoutTowerItemId = 40170;
     public const uint LookoutTowerMinCastleLevel = 16;
+
+    // Headquarters upgrades never wait for these buildings, even if a catalog rule lists them.
+    private static readonly HashSet<uint> CastleIgnoredPrerequisites = [1010, 1011, 1015, 1016];
 
     public static bool IsComplete(CityInfoSnapshot city, CityGrowthCatalog catalog)
     {
@@ -277,6 +288,55 @@ public static class CityGrowthPlanner
         return firstBlocked;
     }
 
+    public static CityBuildingRequirement? FindMissingBaseBuilding(
+        CityInfoSnapshot city,
+        CityGrowthCatalog catalog,
+        IReadOnlySet<uint>? temporarilyRejectedBuildingTypes = null)
+    {
+        if (city.ErrorCode != 0 || !city.CityKnown || !city.QueueKnown)
+            return null;
+
+        var buildings = city.Buildings
+            .Where(building => building.Type != 0)
+            .GroupBy(building => building.Type)
+            .ToDictionary(group => group.Key, group => group.OrderByDescending(building => building.Level).First());
+        var queuedTypes = city.Works
+            .Select(work => city.Buildings.FirstOrDefault(building => building.Id == work.BuildingId)?.Type)
+            .Where(type => type.HasValue)
+            .Select(type => type!.Value)
+            .ToHashSet();
+
+        foreach (var buildingId in catalog.Rules
+                     .Where(rule => rule.Level == 1)
+                     .Select(rule => rule.BuildingId)
+                     .Distinct())
+        {
+            if (buildingId == CastleBuildingType ||
+                buildings.ContainsKey(buildingId) ||
+                queuedTypes.Contains(buildingId) ||
+                (temporarilyRejectedBuildingTypes?.Contains(buildingId) ?? false) ||
+                catalog.HasAmbiguousVariants(buildingId, 1) ||
+                IsLookoutTowerSkipped(buildingId, 1, buildings, catalog))
+            {
+                continue;
+            }
+
+            var rule = catalog.Find(buildingId, 1);
+            if (rule is null)
+                continue;
+            if (rule.Buildings.Any(requirement =>
+                    !buildings.TryGetValue(requirement.BuildingId, out var prerequisite) ||
+                    prerequisite.Level < requirement.Level))
+            {
+                continue;
+            }
+
+            return new CityBuildingRequirement(buildingId, 1);
+        }
+
+        return null;
+    }
+
     private static bool IsLookoutTowerSkipped(
         uint buildingId,
         uint nextLevel,
@@ -322,7 +382,7 @@ public static class CityGrowthPlanner
         if (!visiting.Add((buildingId, nextLevel)))
             return Blocked(buildingId, building.Level, nextLevel, rootBuildingId, rootLevel, "dependency_cycle", null, null);
 
-        var rule = catalog.Find(buildingId, nextLevel);
+        var rule = FindRule(catalog, buildingId, nextLevel);
         if (rule is null)
         {
             // Past the catalog maximum the building is simply done: report it
@@ -334,7 +394,10 @@ public static class CityGrowthPlanner
                 catalog.HasAmbiguousVariants(buildingId, nextLevel) ? "ambiguous_rule" : "missing_rule", null, null);
         }
 
-        foreach (var prerequisite in rule.Buildings)
+        var prerequisites = buildingId == CastleBuildingType
+            ? rule.Buildings.Where(requirement => !CastleIgnoredPrerequisites.Contains(requirement.BuildingId))
+            : rule.Buildings;
+        foreach (var prerequisite in prerequisites)
         {
             var currentLevel = buildings.TryGetValue(prerequisite.BuildingId, out var requiredBuilding)
                 ? requiredBuilding.Level

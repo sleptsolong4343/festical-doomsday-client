@@ -1,9 +1,19 @@
 namespace FesticalDoomsday.Client.Services;
 
+/// <summary>Snapshot of the rotation for status texts.</summary>
+public readonly record struct GrowUpRotationStatus(
+    bool Enabled,
+    int BatchNumber,
+    int BatchCount,
+    int ActiveAccounts,
+    int BatchSize,
+    int Minutes);
+
 /// <summary>
-/// GrowUP rotation without a window: runs connected accounts in batches, one batch at a time,
-/// so that a small number of accounts can work at once. Used by the Telegram bot and headless mode.
-/// The desktop window keeps its own copy of the same algorithm.
+/// Power-saving rotation "Стройка + Тренировка" without a window: all accounts of the group sleep
+/// (GrowUP and training off, farm and alliance help keep running), then one batch at a time gets
+/// GrowUP and automatic training for the batch interval. Used by the Telegram bot and headless mode.
+/// The desktop window runs the same planner on its own account objects.
 /// </summary>
 public sealed class GrowUpRotationService : IDisposable
 {
@@ -21,6 +31,9 @@ public sealed class GrowUpRotationService : IDisposable
     private bool _enabled;
     private bool _disposed;
     private int _cursor;
+    private int _stepIndex;
+    private int _batchNumber;
+    private int _batchCount;
     private int _batchSize = GrowUpRotationPlanner.DefaultBatchSize;
     private int _minutes = GrowUpRotationPlanner.DefaultBatchMinutes;
 
@@ -62,9 +75,19 @@ public sealed class GrowUpRotationService : IDisposable
         }
     }
 
+    public GrowUpRotationStatus Status
+    {
+        get
+        {
+            lock (_lock)
+                return new GrowUpRotationStatus(_enabled, _enabled ? _batchNumber : 0, _batchCount,
+                    _active.Count, _batchSize, _minutes);
+        }
+    }
+
     /// <summary>
     /// Starts the rotation. <paramref name="scope"/> limits it to the given capture paths; null means all accounts.
-    /// Accounts of the queue are stopped first, then the first batch starts right away.
+    /// Every account of the scope is put to sleep first (GrowUP and training off), then the first batch wakes.
     /// </summary>
     public void Start(IReadOnlyList<string>? scope, int batchSize, int minutes)
     {
@@ -80,21 +103,23 @@ public sealed class GrowUpRotationService : IDisposable
             _batchSize = Math.Clamp(batchSize, 1, MaxBatchSize);
             _minutes = Math.Clamp(minutes, 1, MaxMinutes);
             _cursor = 0;
+            _stepIndex = 0;
             _enabled = true;
+            _active.Clear();
 
-            var stopped = 0;
+            var sleeping = 0;
             foreach (var path in Queue())
             {
-                if (_backend.TrySend(StopCommand(path)))
-                    stopped++;
+                if (SendSleep(path))
+                    sleeping++;
             }
 
-            _log?.Invoke($"GrowUP rotation started: {stopped} stopped, batch {_batchSize}, {_minutes} min.");
+            _log?.Invoke($"Build + training rotation started: {sleeping} accounts asleep, batch {_batchSize}, {_minutes} min.");
             Step();
         }
     }
 
-    /// <summary>Stops the rotation and every GrowUP it started. Returns how many accounts were stopped.</summary>
+    /// <summary>Stops the rotation; GrowUP and training are turned off on the active batch. Returns how many accounts were stopped.</summary>
     public int Stop()
     {
         lock (_lock)
@@ -103,16 +128,18 @@ public sealed class GrowUpRotationService : IDisposable
             _enabled = false;
             _scope = null;
             _cursor = 0;
+            _batchNumber = 0;
+            _batchCount = 0;
 
             var stopped = 0;
             foreach (var path in _active)
             {
-                if (_backend.IsConnected(path) && _backend.TrySend(StopCommand(path)))
+                if (_backend.IsConnected(path) && SendSleep(path))
                     stopped++;
             }
 
             _active.Clear();
-            _log?.Invoke($"GrowUP rotation stopped: {stopped} stopped.");
+            _log?.Invoke($"Build + training rotation stopped: {stopped} accounts asleep.");
             return stopped;
         }
     }
@@ -143,37 +170,50 @@ public sealed class GrowUpRotationService : IDisposable
 
         _timer.Change(Timeout.Infinite, Timeout.Infinite);
         var queue = Queue();
-        var batch = GrowUpRotationPlanner.NextBatch(queue, _cursor, _batchSize, out var nextCursor);
-        _cursor = nextCursor;
+        var plan = GrowUpRotationPlanner.PlanStep(queue, _cursor, _batchSize, _stepIndex, _active.ToList(),
+            StringComparer.OrdinalIgnoreCase);
+        _cursor = plan.NextCursor;
+        _stepIndex++;
+        _batchNumber = plan.BatchNumber;
+        _batchCount = plan.BatchCount;
 
-        var batchSet = new HashSet<string>(batch, StringComparer.OrdinalIgnoreCase);
-        foreach (var path in _active.ToList())
+        foreach (var path in plan.ToSleep)
         {
-            if (batchSet.Contains(path))
-                continue;
-
-            if (!_backend.IsConnected(path) || _backend.TrySend(StopCommand(path)))
+            if (!_backend.IsConnected(path) || SendSleep(path))
                 _active.Remove(path);
         }
 
-        foreach (var path in batch)
+        foreach (var path in plan.ToWake)
         {
-            if (_active.Contains(path))
-                continue;
-
-            if (_backend.TrySend(StartCommand(path)))
+            if (SendWake(path))
                 _active.Add(path);
         }
 
-        if (batch.Count == 0)
+        if (plan.Batch.Count == 0)
         {
-            _log?.Invoke("GrowUP rotation: no connected accounts in scope, checking again in 1 minute.");
+            _batchNumber = 0;
+            _log?.Invoke("Build + training rotation: no connected accounts in scope, checking again in 1 minute.");
             _timer.Change(RetryDelay, Timeout.InfiniteTimeSpan);
             return;
         }
 
-        _log?.Invoke($"GrowUP rotation batch: {_active.Count} of {queue.Count} connected accounts running, next switch in {_minutes} min.");
+        _log?.Invoke($"Build + training rotation: batch {_batchNumber} of {_batchCount}, {_active.Count} accounts awake, next switch in {_minutes} min.");
         _timer.Change(TimeSpan.FromMinutes(_minutes), Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>Sleep: GrowUP and training off; farm and alliance help are not touched.</summary>
+    private bool SendSleep(string path)
+    {
+        var growUpStopped = _backend.TrySend(StopCommand(path));
+        var trainingStopped = _backend.TrySend(TrainingStopCommand(path));
+        return growUpStopped || trainingStopped;
+    }
+
+    private bool SendWake(string path)
+    {
+        var growUpStarted = _backend.TrySend(RotationStartCommand(path));
+        var trainingStarted = _backend.TrySend(TrainingStartCommand(path));
+        return growUpStarted || trainingStarted;
     }
 
     private IReadOnlyList<string> Queue()
@@ -190,14 +230,35 @@ public sealed class GrowUpRotationService : IDisposable
         action = "growup_start",
         account = path,
         mode = "city",
-        research = true,
-        heroes = true,
         use_bag_resources = false
+    };
+
+    /// <summary>GrowUP for an active rotation batch: spends bag resources without asking.</summary>
+    public static object RotationStartCommand(string path) => new
+    {
+        action = "growup_start",
+        account = path,
+        mode = "city",
+        use_bag_resources = true,
+        rotation_window = true
     };
 
     public static object StopCommand(string path) => new
     {
         action = "growup_stop",
+        account = path
+    };
+
+    public static object TrainingStartCommand(string path) => new
+    {
+        action = "training_start",
+        account = path,
+        count = 0
+    };
+
+    public static object TrainingStopCommand(string path) => new
+    {
+        action = "training_stop",
         account = path
     };
 

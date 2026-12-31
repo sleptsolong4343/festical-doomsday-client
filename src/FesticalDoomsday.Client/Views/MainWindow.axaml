@@ -229,11 +229,11 @@
                     <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,0,6" VerticalAlignment="Center">
                         <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationBatchLabel}"
                                    VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
-                        <TextBox x:Name="GrowUpRotationBatchBox" Width="52" Text="3"
+                        <TextBox x:Name="GrowUpRotationBatchBox" Width="52" Text="1"
                                  ToolTip.Tip="{loc:Loc Key=GrowUpRotationBatchTip}" />
                         <TextBlock Classes="caption" Text="{loc:Loc Key=GrowUpRotationMinutesLabel}"
                                    VerticalAlignment="Center" ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
-                        <TextBox x:Name="GrowUpRotationMinutesBox" Width="52" Text="7"
+                        <TextBox x:Name="GrowUpRotationMinutesBox" Width="52" Text="4"
                                  ToolTip.Tip="{loc:Loc Key=GrowUpRotationMinutesTip}" />
                     </StackPanel>
                 </WrapPanel>

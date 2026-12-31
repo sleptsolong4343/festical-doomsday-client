@@ -50,6 +50,7 @@ public partial class MainWindow : Window
     private IReadOnlyList<AccountSession>? _growUpRotationScope;
     private bool _growUpRotationEnabled;
     private int _growUpRotationCursor;
+    private int _growUpRotationStep;
     private int _growUpRotationBatchSize = GrowUpRotationPlanner.DefaultBatchSize;
     private int _growUpRotationMinutes = GrowUpRotationPlanner.DefaultBatchMinutes;
 
@@ -2191,12 +2192,13 @@ public partial class MainWindow : Window
         _growUpRotationBatchSize = batchSize;
         _growUpRotationMinutes = minutes;
         _growUpRotationCursor = 0;
+        _growUpRotationStep = 0;
         _growUpRotationEnabled = true;
 
         var stopped = 0;
         foreach (var account in GetGrowUpRotationQueue())
         {
-            if (TrySendGrowUpStop(account))
+            if (TrySendGrowUpRotationSleep(account))
                 stopped++;
         }
 
@@ -2213,28 +2215,24 @@ public partial class MainWindow : Window
             return;
 
         var queue = GetGrowUpRotationQueue();
-        var batch = GrowUpRotationPlanner.NextBatch(queue, _growUpRotationCursor, _growUpRotationBatchSize, out var nextCursor);
-        _growUpRotationCursor = nextCursor;
+        var plan = GrowUpRotationPlanner.PlanStep(queue, _growUpRotationCursor, _growUpRotationBatchSize,
+            _growUpRotationStep, _growUpRotationActive);
+        _growUpRotationCursor = plan.NextCursor;
+        _growUpRotationStep++;
 
-        foreach (var account in _growUpRotationActive.ToList())
+        foreach (var account in plan.ToSleep)
         {
-            if (batch.Contains(account))
-                continue;
-
-            if (!account.IsConnected || TrySendGrowUpStop(account))
+            if (!account.IsConnected || TrySendGrowUpRotationSleep(account))
                 RemoveGrowUpRotationActive(account);
         }
 
-        foreach (var account in batch)
+        foreach (var account in plan.ToWake)
         {
-            if (_growUpRotationActive.Contains(account))
-                continue;
-
-            if (TrySendGrowUpStart(account))
+            if (TrySendGrowUpRotationWake(account))
                 AddGrowUpRotationActive(account);
         }
 
-        if (batch.Count == 0)
+        if (plan.Batch.Count == 0)
         {
             var waiting = Localizer.Instance.Format("TextGrowUpRotationWaiting", 1);
             SetStatus(waiting, "warn");
@@ -2245,7 +2243,7 @@ public partial class MainWindow : Window
         {
             var names = string.Join(", ", _growUpRotationActive.Select(account => account.Name));
             var message = Localizer.Instance.Format("TextGrowUpRotationBatch",
-                _growUpRotationActive.Count, queue.Count, names, _growUpRotationMinutes);
+                plan.BatchNumber, plan.BatchCount, _growUpRotationActive.Count, queue.Count, names, _growUpRotationMinutes);
             SetStatus(message, "info");
             AddLog(message, "info");
             _growUpRotationTimer.Interval = TimeSpan.FromMinutes(_growUpRotationMinutes);
@@ -2264,7 +2262,7 @@ public partial class MainWindow : Window
         var stopped = 0;
         foreach (var account in _growUpRotationActive.ToList())
         {
-            if (account.IsConnected && TrySendGrowUpStop(account))
+            if (account.IsConnected && TrySendGrowUpRotationSleep(account))
                 stopped++;
             RemoveGrowUpRotationActive(account);
         }
@@ -2312,14 +2310,42 @@ public partial class MainWindow : Window
         }
     }
 
+    private bool TrySendGrowUpRotationWake(AccountSession account)
+    {
+        var growUpStarted = TrySendToBackend(account, new
+        {
+            action = "growup_start",
+            account = account.CapturePath,
+            mode = "city",
+            use_bag_resources = true
+        });
+        var trainingStarted = TrySendToBackend(account, new
+        {
+            action = "training_start",
+            account = account.CapturePath,
+            count = 0
+        });
+        return growUpStarted || trainingStarted;
+    }
+
+    /// <summary>Sleep: GrowUP and training off; farm and alliance help keep running.</summary>
+    private bool TrySendGrowUpRotationSleep(AccountSession account)
+    {
+        var growUpStopped = TrySendGrowUpStop(account);
+        var trainingStopped = TrySendToBackend(account, new
+        {
+            action = "training_stop",
+            account = account.CapturePath
+        });
+        return growUpStopped || trainingStopped;
+    }
+
     private bool TrySendGrowUpStart(AccountSession account) =>
         TrySendToBackend(account, new
         {
             action = "growup_start",
             account = account.CapturePath,
             mode = "city",
-            research = true,
-            heroes = true,
             use_bag_resources = false
         });
 

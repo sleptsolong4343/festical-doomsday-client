@@ -67,7 +67,7 @@ public partial class GrowUpWindow : Window
     /// <summary>The account this form belongs to.</summary>
     public AccountSession? Account { get; }
 
-    /// <summary>Raised by Start with the chosen targets (city, research, heroes).</summary>
+    /// <summary>Raised by Start with the selected targets (city, research, heroes) and the bag-resources choice.</summary>
     public event Action<AccountSession, bool, bool, bool, bool>? StartRequested;
 
     /// <summary>Raised by the same button while GrowUP is running.</summary>
@@ -475,7 +475,8 @@ public partial class GrowUpWindow : Window
         }
         if (AnyTargetChecked)
         {
-            StartRequested?.Invoke(account,
+            StartRequested?.Invoke(
+                account,
                 CityCheck.IsChecked == true,
                 ResearchCheck.IsChecked == true,
                 HeroesCheck.IsChecked == true,

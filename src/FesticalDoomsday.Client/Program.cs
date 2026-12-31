@@ -195,11 +195,11 @@ internal static class Program
                     case "rotation" when argument == "on":
                         host.Rotation.Start(null, GrowUpRotationPlanner.DefaultBatchSize,
                             GrowUpRotationPlanner.DefaultBatchMinutes);
-                        HeadlessLog("GrowUP rotation started.");
+                        HeadlessLog("Rotation: Building + Training started.");
                         break;
                     case "rotation" when argument == "off":
                         host.Rotation.Stop();
-                        HeadlessLog("GrowUP rotation stopped.");
+                        HeadlessLog("Rotation: Building + Training stopped.");
                         break;
                     case "exit":
                     case "quit":
@@ -225,7 +225,7 @@ internal static class Program
     {
         var connected = paths.Count(path => backend.IsConnected(path));
         HeadlessLog($"Accounts: {paths.Count}, connected: {connected}, " +
-                    $"GrowUP rotation: {(host.Rotation.IsEnabled ? "on" : "off")}");
+                    $"Rotation: Building + Training: {(host.Rotation.IsEnabled ? "on" : "off")}");
         foreach (var path in paths)
             HeadlessLog($"  {Path.GetFileName(path)}: {(backend.IsConnected(path) ? "connected" : "disconnected")}");
     }

@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
 		xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+		xmlns:models="clr-namespace:FesticalDoomsday.Client.Models"
 		x:Class="FesticalDoomsday.Client.Views.VpsServersWindow"
 		Title="VPS servers"
 		Width="860" Height="600" MinWidth="720" MinHeight="520"
@@ -15,7 +16,7 @@
 				</StackPanel>
 				<ListBox x:Name="ServerList">
 					<ListBox.ItemTemplate>
-						<DataTemplate>
+						<DataTemplate x:DataType="models:VpsServerProfile">
 							<TextBlock Text="{Binding Name}" />
 						</DataTemplate>
 					</ListBox.ItemTemplate>

@@ -643,33 +643,23 @@ public static class ApiEndpoints
                     return error;
 
                 var mode = string.IsNullOrWhiteSpace(request.Mode)
-                    ? null
+                    ? "city"
                     : request.Mode.Trim().ToLowerInvariant();
-                if (mode is not null && mode != "city")
+                if (mode != "city")
                     return ApiResults.ValidationError("mode must be \"city\" when provided.");
 
-                var research = request.Research ?? false;
-                var heroes = request.Heroes ?? false;
                 var useBagResources = request.UseBagResources ?? false;
-                if (mode != "city" && !research && !heroes)
-                {
-                    return ApiResults.ValidationError(
-                        "Select at least one target: mode \"city\", research, or heroes.");
-                }
-
                 return SendCommand(backend, "growup_start", new
                 {
                     action = "growup_start",
                     account,
                     mode,
-                    research,
-                    heroes,
                     use_bag_resources = useBagResources
                 });
             })
             .WithName("StartGrowUp")
             .WithTags("GrowUP")
-            .WithSummary("Starts GrowUP for one account (city upgrades, research queue and/or hero EXP feeding).");
+            .WithSummary("Starts GrowUP for one account (city building upgrades).");
 
         api.MapPost("/accounts/growup/stop", (AccountRequest request, BackendHost backend) =>
                 SendAccountCommand(request.Account, "growup_stop", backend))

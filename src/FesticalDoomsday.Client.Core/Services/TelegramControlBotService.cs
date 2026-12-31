@@ -34,11 +34,13 @@ public sealed class TelegramControlBotService : BackgroundService
         public bool AwaitingName { get; set; }
     }
     private sealed record PendingDelete(string Group, string Path, string Name);
+    private sealed record ResourceSnapshot(ulong Food, ulong Wood, ulong Steel, ulong Oil, DateTimeOffset UpdatedAt);
     private const int MaxDetailAccounts = 40;
     private const int MaxErrorReplyLength = 500;
     private const int MaxGroupNameLength = 40;
     private const long MaxUploadBytes = 5 * 1024 * 1024;
-    private static readonly TimeSpan BagRefreshWait = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan BagRefreshTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan BagRefreshPoll = TimeSpan.FromMilliseconds(100);
     private const string FarmResourcePrefix = "farm_res_";
     private const string DeletePickPrefix = "delete_pick_";
 
@@ -53,6 +55,8 @@ public sealed class TelegramControlBotService : BackgroundService
     private readonly ConcurrentDictionary<long, UploadState> _uploads = new();
     private readonly ConcurrentDictionary<long, PendingDelete> _pendingDeletes = new();
     private readonly GrowUpRotationService _rotation;
+    private readonly ConcurrentDictionary<string, ResourceSnapshot> _warehouseByAccount = new(PathComparer());
+    private readonly ConcurrentDictionary<string, ResourceSnapshot> _bagByAccount = new(PathComparer());
     private long _offset;
 
     public TelegramControlBotService(
@@ -73,6 +77,7 @@ public sealed class TelegramControlBotService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _ = ConsumeResourceEventsAsync(stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
             var configuration = _settings.Current;
@@ -356,7 +361,7 @@ public sealed class TelegramControlBotService : BackgroundService
             $"Автопереподключение {reconnect}/{accounts.Count}",
             $"GrowUP ВКЛ: {growUp.Enabled}/{accounts.Count} (известно {growUp.Known})",
             $"Тренировка ВКЛ: {training.Enabled}/{accounts.Count} (известно {training.Known})",
-            $"Ротация GrowUP: {RotationStatusText()}",
+            $"Ротация: Стройка + Тренировка: {RotationStatusText()}",
             $"Всего ресурсов (млн; известно по {resources.KnownAccounts}/{accounts.Count}): " +
             $"еда {FormatResourceMillions(Add(resources.WarehouseFood, resources.BagFood))} · " +
             $"дерево {FormatResourceMillions(Add(resources.WarehouseWood, resources.BagWood))} · " +
@@ -442,7 +447,7 @@ public sealed class TelegramControlBotService : BackgroundService
         rows.Add([Button("farm_start", group, "▶️ Фарм ВКЛ"), Button("farm_stop", group, "⏸ Фарм ВЫКЛ")]);
         rows.Add([Button("farm_resource_menu", group, "⛏ Выбрать ресурс фарма")]);
         rows.Add([Button("growup_on", group, "🏗 GrowUP ВКЛ"), Button("growup_off", group, "⏹ GrowUP ВЫКЛ")]);
-        rows.Add([Button("rotation_on", group, "🔁 Ротация GrowUP ВКЛ"), Button("rotation_off", group, "⏹ Ротация ВЫКЛ")]);
+        rows.Add([Button("rotation_on", group, "🔁 Стройка + Тренировка ВКЛ"), Button("rotation_off", group, "⏹ Ротация ВЫКЛ")]);
         rows.Add([Button("training_on", group, "⚔️ Тренировка ВКЛ"), Button("training_off", group, "⏹ Тренировка ВЫКЛ")]);
         rows.Add([Button("add_accounts", group, "➕ Добавить аккаунты"), Button("delete_menu", group, "🗑 Удалить аккаунт")]);
         rows.Add([Button("connect", group, "🔌 Подключить"), Button("disconnect", group, "⏻ Отключить")]);
@@ -455,15 +460,20 @@ public sealed class TelegramControlBotService : BackgroundService
     private async Task<ResourceTotals> ReadFreshResourceTotals(IReadOnlyList<ManagedAccount> accounts,
         CancellationToken cancellationToken)
     {
-        // The bag reply arrives asynchronously through the event stream, so wait briefly before reading the cache.
-        var requested = 0;
+        // Bag replies arrive asynchronously; wait until every requested account has answered, or the timeout passes.
+        var requestedAt = DateTimeOffset.UtcNow;
+        var requested = new List<string>();
         foreach (var account in accounts.Where(item => item.Connected))
         {
             if (_backend.TrySend(new { action = "bag_items", account = account.Path }))
-                requested++;
+                requested.Add(account.Path);
         }
-        if (requested > 0)
-            await Task.Delay(BagRefreshWait, cancellationToken);
+        var deadline = requestedAt + BagRefreshTimeout;
+        while (DateTimeOffset.UtcNow < deadline &&
+               requested.Any(path => !_bagByAccount.TryGetValue(path, out var bag) || bag.UpdatedAt < requestedAt))
+        {
+            await Task.Delay(BagRefreshPoll, cancellationToken);
+        }
         return ReadResourceTotals(accounts);
     }
 
@@ -494,7 +504,7 @@ public sealed class TelegramControlBotService : BackgroundService
                 : accounts.Select(account => account.Path).ToList();
             _rotation.Start(scope, GrowUpRotationPlanner.DefaultBatchSize, GrowUpRotationPlanner.DefaultBatchMinutes);
             await ShowMainMenu(configuration.BotToken, callback.UserId, chatId, messageId, group,
-                $"✅ Ротация GrowUP включена: пачка {_rotation.BatchSize}, {_rotation.Minutes} мин.", cancellationToken);
+                $"✅ Ротация «Стройка + Тренировка» включена: {RotationStatusText()}.", cancellationToken);
             return;
         }
         if (action == "rotation_off")
@@ -502,7 +512,7 @@ public sealed class TelegramControlBotService : BackgroundService
             // The rotation is one global service, so turning it off stops the accounts it started in any group.
             var stopped = _rotation.Stop();
             await ShowMainMenu(configuration.BotToken, callback.UserId, chatId, messageId, group,
-                $"✅ Ротация GrowUP выключена, GrowUP остановлен на {stopped} аккаунтах.", cancellationToken);
+                $"✅ Ротация выключена, GrowUP и тренировка остановлены на {stopped} аккаунтах.", cancellationToken);
             return;
         }
 
@@ -1005,9 +1015,17 @@ public sealed class TelegramControlBotService : BackgroundService
         return (latest.Values.Count(value => value), latest.Count);
     }
 
-    private string RotationStatusText() => _rotation.IsEnabled
-        ? $"ВКЛ (пачка {_rotation.BatchSize}, {_rotation.Minutes} мин)"
-        : "ВЫКЛ";
+    private string RotationStatusText()
+    {
+        var status = _rotation.Status;
+        if (!status.Enabled)
+            return "ВЫКЛ";
+
+        var batch = status.BatchNumber == 0
+            ? "нет подключённых аккаунтов"
+            : $"активна пачка {status.BatchNumber} из {status.BatchCount}, в работе: {status.ActiveAccounts}";
+        return $"ВКЛ ({batch}; пачка {status.BatchSize} акк., {status.Minutes} мин)";
+    }
 
     private static object UploadKeyboard() => new
     {
@@ -1383,80 +1401,111 @@ public sealed class TelegramControlBotService : BackgroundService
         return result;
     }
 
+    /// <summary>Keeps the latest warehouse and bag state of every account, so totals do not depend on the recent-events window.</summary>
+    private async Task ConsumeResourceEventsAsync(CancellationToken stoppingToken)
+    {
+        using var subscription = _events.Subscribe();
+        try
+        {
+            while (await subscription.Reader.WaitToReadAsync(stoppingToken))
+            {
+                while (subscription.Reader.TryRead(out var line))
+                    TrackResourceEvent(line);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            ReportError("resource totals", exception);
+        }
+    }
+
+    private void TrackResourceEvent(string line)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("account", out var accountElement) || accountElement.ValueKind != JsonValueKind.String ||
+                !root.TryGetProperty("known", out var known) || known.ValueKind != JsonValueKind.True)
+                return;
+            var accountPath = accountElement.GetString() ?? string.Empty;
+            var eventType = root.TryGetProperty("type", out var typeElement) && typeElement.ValueKind == JsonValueKind.String
+                ? typeElement.GetString()
+                : null;
+            var now = DateTimeOffset.UtcNow;
+            if (eventType == "player_base")
+            {
+                _warehouseByAccount[accountPath] = new ResourceSnapshot(ReadUInt(root, "food"), ReadUInt(root, "wood"),
+                    ReadUInt(root, "steel"), ReadUInt(root, "oil"), now);
+            }
+            else if (eventType == "bag_items" && root.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
+            {
+                var (food, wood, steel, oil) = ReadBagResources(items);
+                _bagByAccount[accountPath] = new ResourceSnapshot(food, wood, steel, oil, now);
+            }
+        }
+        catch (JsonException)
+        {
+        }
+    }
+
+    /// <summary>Sums resource packs in the bag using the same item table as bag auto-unpack.</summary>
+    private static (ulong Food, ulong Wood, ulong Steel, ulong Oil) ReadBagResources(JsonElement items)
+    {
+        ulong food = 0, wood = 0, steel = 0, oil = 0;
+        foreach (var item in items.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("id", out var itemId) ||
+                !itemId.TryGetUInt32(out var parsedId) ||
+                !item.TryGetProperty("count", out var countElement) || !countElement.TryGetUInt64(out var count))
+                continue;
+            var definition = ItemCatalog.Find(parsedId);
+            if (definition is not { Usable: true, Resource: { } resource })
+                continue;
+            var amount = count > ulong.MaxValue / definition.Amount ? ulong.MaxValue : count * definition.Amount;
+            switch (resource.ToLowerInvariant())
+            {
+                case "food": food = Add(food, amount); break;
+                case "wood": wood = Add(wood, amount); break;
+                case "steel": steel = Add(steel, amount); break;
+                case "oil": oil = Add(oil, amount); break;
+            }
+        }
+        return (food, wood, steel, oil);
+    }
+
     private ResourceTotals ReadResourceTotals(IReadOnlyList<ManagedAccount> accounts)
     {
         var names = accounts.Select(account => account.Path).ToHashSet(PathComparer());
-        var baseByAccount = new Dictionary<string, (ulong Food, ulong Wood, ulong Steel, ulong Oil)>(PathComparer());
-        var bagByAccount = new Dictionary<string, (ulong Food, ulong Wood, ulong Steel, ulong Oil)>(PathComparer());
-        foreach (var line in _events.GetRecent(EventHub.MaxRecentEvents))
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(line);
-                var root = document.RootElement;
-                if (root.ValueKind != JsonValueKind.Object ||
-                    !root.TryGetProperty("account", out var accountElement) || accountElement.ValueKind != JsonValueKind.String)
-                    continue;
-                var accountPath = accountElement.GetString() ?? string.Empty;
-                if (!names.Contains(accountPath) || !root.TryGetProperty("known", out var known) ||
-                    known.ValueKind != JsonValueKind.True)
-                    continue;
-                var eventType = root.TryGetProperty("type", out var typeElement) && typeElement.ValueKind == JsonValueKind.String
-                    ? typeElement.GetString()
-                    : null;
-                if (eventType == "player_base")
-                {
-                    baseByAccount[accountPath] = (ReadUInt(root, "food"), ReadUInt(root, "wood"),
-                        ReadUInt(root, "steel"), ReadUInt(root, "oil"));
-                }
-                else if (eventType == "bag_items" && root.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
-                {
-                    ulong currentFood = 0, currentWood = 0, currentSteel = 0, currentOil = 0;
-                    foreach (var item in items.EnumerateArray())
-                    {
-                        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("id", out var itemId) ||
-                            !itemId.TryGetUInt32(out var parsedId) ||
-                            !item.TryGetProperty("count", out var countElement) || !countElement.TryGetUInt64(out var count))
-                            continue;
-                        var definition = ItemCatalog.Find(parsedId);
-                        if (definition is not { Usable: true, Resource: { } resource })
-                            continue;
-                        var amount = count > ulong.MaxValue / definition.Amount ? ulong.MaxValue : count * definition.Amount;
-                        switch (resource.ToLowerInvariant())
-                        {
-                            case "food": currentFood = Add(currentFood, amount); break;
-                            case "wood": currentWood = Add(currentWood, amount); break;
-                            case "steel": currentSteel = Add(currentSteel, amount); break;
-                            case "oil": currentOil = Add(currentOil, amount); break;
-                        }
-                    }
-                    bagByAccount[accountPath] = (currentFood, currentWood, currentSteel, currentOil);
-                }
-            }
-            catch (JsonException)
-            {
-            }
-        }
         ulong warehouseFood = 0, warehouseWood = 0, warehouseSteel = 0, warehouseOil = 0;
         ulong bagFood = 0, bagWood = 0, bagSteel = 0, bagOil = 0;
+        var knownAccounts = 0;
         foreach (var account in names)
         {
-            if (baseByAccount.TryGetValue(account, out var stored))
+            var known = false;
+            if (_warehouseByAccount.TryGetValue(account, out var stored))
             {
+                known = true;
                 warehouseFood = Add(warehouseFood, stored.Food);
                 warehouseWood = Add(warehouseWood, stored.Wood);
                 warehouseSteel = Add(warehouseSteel, stored.Steel);
                 warehouseOil = Add(warehouseOil, stored.Oil);
             }
-            if (bagByAccount.TryGetValue(account, out var bag))
+            if (_bagByAccount.TryGetValue(account, out var bag))
             {
+                known = true;
                 bagFood = Add(bagFood, bag.Food);
                 bagWood = Add(bagWood, bag.Wood);
                 bagSteel = Add(bagSteel, bag.Steel);
                 bagOil = Add(bagOil, bag.Oil);
             }
+            if (known)
+                knownAccounts++;
         }
-        var knownAccounts = names.Count(account => baseByAccount.ContainsKey(account) || bagByAccount.ContainsKey(account));
         return new ResourceTotals(warehouseFood, warehouseWood, warehouseSteel, warehouseOil,
             bagFood, bagWood, bagSteel, bagOil, knownAccounts);
     }

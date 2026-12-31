@@ -331,7 +331,7 @@ public sealed class ServerApiTests
     [InlineData("/api/v1/accounts/refinery/start", "{\"account\":\"a.json\",\"mode\":\"plant=1\"}", "refinery_start")]
     [InlineData("/api/v1/accounts/refinery/stop", "{\"account\":\"a.json\"}", "refinery_stop")]
     [InlineData("/api/v1/accounts/refinery/query", "{\"account\":\"a.json\"}", "refinery_query")]
-    [InlineData("/api/v1/accounts/growup/start", "{\"account\":\"a.json\",\"mode\":\"city\",\"heroes\":true}", "growup_start")]
+    [InlineData("/api/v1/accounts/growup/start", "{\"account\":\"a.json\",\"mode\":\"city\"}", "growup_start")]
     [InlineData("/api/v1/accounts/growup/stop", "{\"account\":\"a.json\"}", "growup_stop")]
     [InlineData("/api/v1/accounts/growup/resource-decision", "{\"account\":\"a.json\",\"requestId\":\"r1\",\"approved\":true}", "growup_resource_decision")]
     [InlineData("/api/v1/accounts/transport/info", "{\"account\":\"a.json\"}", "transport_info")]

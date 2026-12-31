@@ -26,6 +26,8 @@ internal sealed class BackendCommand
     public bool? Heroes { get; init; }
     /// <summary>GrowUP may use resource packs from the bag without prompting.</summary>
     public bool? UseBagResources { get; init; }
+    /// <summary>The GrowUP start belongs to the active Build + Training rotation batch.</summary>
+    public bool? RotationWindow { get; init; }
     public string? RequestId { get; init; }
     public bool? Approved { get; init; }
     public ulong? GuildId { get; init; }
@@ -104,6 +106,10 @@ internal sealed class BackendCommand
                 UseBagResources = root.TryGetProperty("use_bag_resources", out var useBagResources) &&
                                   useBagResources.ValueKind is JsonValueKind.True or JsonValueKind.False
                     ? useBagResources.GetBoolean()
+                    : null,
+                RotationWindow = root.TryGetProperty("rotation_window", out var rotationWindow) &&
+                                 rotationWindow.ValueKind is JsonValueKind.True or JsonValueKind.False
+                    ? rotationWindow.GetBoolean()
                     : null,
                 RequestId = GetString(root, "request_id"),
                 Approved = root.TryGetProperty("approved", out var approved) &&
@@ -1526,7 +1532,11 @@ public sealed class BackendService : IDisposable
     private sealed class Account
     {
         private readonly Action<string, string?, JsonObject?> _emit;
-        private readonly BlockingCollection<BackendCommand> _queue = new();
+        private readonly object _commandLock = new();
+        private readonly Queue<BackendCommand> _commands = new();
+        private readonly Queue<BackendCommand> _priorityCommands = new();
+        private readonly SemaphoreSlim _commandSignal = new(0);
+        private bool _commandsClosed;
         private readonly BlockingCollection<(ushort Opcode, byte[] Body)> _guildReplies = new();
         private readonly object _helpLock = new();
         private readonly object _autoMailLock = new();
@@ -1687,6 +1697,19 @@ public sealed class BackendService : IDisposable
         private bool _growUpResearchEnabled;
         private bool _growUpHeroesEnabled;
         private bool _growUpUseBagResources;
+        // Set while this account runs in the active GrowUP rotation batch; free hero search runs in that window too.
+        private bool _growUpRotationWindow;
+        // Free search due times (unix seconds) from the server's recruit notices; null until a notice arrives.
+        // A due time is consumed when its search is sent, so a search is never repeated without a new notice.
+        private ulong? _heroNormalSearchAt;
+        private ulong? _heroAdvancedSearchAt;
+        private bool _heroAdvancedSearchReady;
+        // In-flight free search: 1 normal, 2 advanced, 3 advanced reward-info precondition, 0 none.
+        private uint _heroSearchPendingType;
+        private double _heroSearchSentAt;
+        // Set when the Headquarters is refused (5206) and its furniture rounds are spent:
+        // the planner builds missing level-1 base buildings before retrying it.
+        private bool _growUpCastleRecoveryPending;
         private const int HeroNotOwnedErrorCode = 5602;
         // Hero has reached the level cap for its current rank (not a transient failure).
         private const int HeroLevelCapErrorCode = 5638;
@@ -1715,6 +1738,8 @@ public sealed class BackendService : IDisposable
         private readonly Dictionary<uint, ChessBoardBox> _chessBoxes = new();
         private readonly HashSet<ulong> _rebuiltBuildingIds = new();
         private bool _rebuildListKnown;
+        // Last Headquarters level seen by GrowUP (guarded by _shelterLock); a rise re-opens refused ruins.
+        private uint _growUpObservedCastleLevel;
         // The static JSON tables are read from disk once and shared by every account.
         private static readonly object SharedCatalogLock = new();
         private static BrokenBuildingCatalog? _brokenBuildingCatalog;
@@ -1747,6 +1772,11 @@ public sealed class BackendService : IDisposable
             bool ApprovalGranted = false);
 
         private const int CityUpgradeFunctionClosedErrorCode = 5214;
+
+        // The server refuses to place a ruined building on an empty tile; it has to be repaired instead.
+        private const int RuinPlacementErrorCode = 5213;
+        // The building already stands on the map as a ruin; repair it instead of trying other tiles.
+        private const int RuinExistsErrorCode = 5203;
 
         private sealed record PendingCityUpgrade(
             uint Type,
@@ -1787,6 +1817,27 @@ public sealed class BackendService : IDisposable
         private double _growUpHeroNextAt;
         private readonly Dictionary<ulong, int> _growUpHeroFailures = new();
         private readonly HashSet<ulong> _growUpHeroNotOwned = new();
+        // Named-fragment skill upgrades and farm star promotions: per-hero retry times (Monotonic seconds)
+        // and the single upgrade awaiting its reply.
+        private readonly Dictionary<ulong, double> _growUpSkillNextAt = new();
+        private readonly Dictionary<ulong, double> _growUpStarNextAt = new();
+        private (ulong HeroId, bool Star, double SentAt)? _growUpUpgradePending;
+        private const double UpgradeReplyTimeoutSeconds = 20;
+        private const double UpgradeRejectCooldownSeconds = 600;
+        private const double SkillUpgradeSuccessCooldownSeconds = 3;
+        private const double StarUpgradeSuccessCooldownSeconds = 60;
+        // Farm hero star recipe: one 52004 and five 52005, as sent by the captured star promotion.
+        private static readonly (uint ItemId, uint Count)[] FarmStarRecipe = [(52004, 1), (52005, 5)];
+        // Radar Station quests by radar id (guarded by _growUpLock), the single reward request awaiting its reply,
+        // the last 12-hour UTC cycle that was fully collected, and the next rotation-window collection.
+        private readonly Dictionary<ulong, RadarQuest> _radarQuests = new();
+        private (ulong RadarId, double SentAt)? _radarRewardPending;
+        private long _radarCycleCollected = -1;
+        private double _radarRotationCheckAt;
+        private const uint RadarStationBuildingType = 1029;
+        private const long RadarCycleSeconds = 12 * 60 * 60;
+        private const double RadarRewardTimeoutSeconds = 20;
+        private const double RadarRotationCheckSeconds = 600;
         // hero id -> star (rank) at which the server reported the level cap; cleared on rank-up or session reset.
         private readonly Dictionary<ulong, ulong> _growUpHeroLevelCapped = new();
         private readonly Dictionary<uint, int> _manualHeroExpUsesPending = new();
@@ -2243,18 +2294,49 @@ public sealed class BackendService : IDisposable
         /// <summary>True while this account has a live GameServer session.</summary>
         public bool IsConnected => _game is not null;
 
-        public void Enqueue(BackendCommand command)
+        public void Enqueue(BackendCommand command) => AddCommand(command, _commands);
+
+        /// <summary>Runs right after the command in progress, ahead of every normal queued command.</summary>
+        public void EnqueuePriority(BackendCommand command) => AddCommand(command, _priorityCommands);
+
+        private void AddCommand(BackendCommand command, Queue<BackendCommand> lane)
         {
-            try
+            lock (_commandLock)
             {
-                _queue.Add(command);
+                if (_commandsClosed)
+                    return;
+
+                lane.Enqueue(command);
             }
-            catch (ObjectDisposedException)
+
+            _commandSignal.Release();
+        }
+
+        /// <summary>Blocks until a command is ready; returns null once the queue is closed and drained.</summary>
+        private BackendCommand? TakeCommand()
+        {
+            _commandSignal.Wait();
+            lock (_commandLock)
             {
+                if (_priorityCommands.Count > 0)
+                    return _priorityCommands.Dequeue();
+                if (_commands.Count > 0)
+                    return _commands.Dequeue();
+                return null;
             }
-            catch (InvalidOperationException)
+        }
+
+        private void CloseCommands()
+        {
+            lock (_commandLock)
             {
+                if (_commandsClosed)
+                    return;
+
+                _commandsClosed = true;
             }
+
+            _commandSignal.Release();
         }
 
         public string? EnqueueBulkTransportAndWait(BackendCommand command, TimeSpan timeout)
@@ -2273,7 +2355,8 @@ public sealed class BackendService : IDisposable
                 return completion.Task.Result;
             }
 
-            Enqueue(command);
+            // Telegram and manual transfers are priority: they must not wait behind rotation or farm commands.
+            EnqueuePriority(command);
             if (!completion.Task.Wait(timeout))
             {
                 StopBulkTransport("Bulk transfer timed out waiting for a caravan or march return.");
@@ -2286,7 +2369,7 @@ public sealed class BackendService : IDisposable
         {
             try
             {
-                foreach (var command in _queue.GetConsumingEnumerable())
+                while (TakeCommand() is { } command)
                 {
                     if (_shutdown)
                         break; // removed account: queued commands must not execute
@@ -2432,7 +2515,8 @@ public sealed class BackendService : IDisposable
                         command.Mode,
                         command.Research ?? false,
                         command.Heroes ?? false,
-                        command.UseBagResources ?? false);
+                        command.UseBagResources ?? false,
+                        command.RotationWindow ?? false);
                     break;
                 case "growup_resource_decision":
                     ResolveGrowUpResourceDecision(command.RequestId, command.Approved ?? false);
@@ -3974,6 +4058,14 @@ public sealed class BackendService : IDisposable
             return null;
         }
 
+        /// <summary>Whether a listed ruin of this building type still waits for its wrench repair.</summary>
+        private bool IsUnrepairedRuinType(uint buildingType, CityInfoSnapshot snapshot)
+        {
+            var broken = GrowUpBrokenBuildings();
+            lock (_shelterLock)
+                return UnrepairedBuildings(broken, snapshot).Any(ruin => ruin.Rule.BuildingType == buildingType);
+        }
+
         /// <summary>Ruins not yet rebuilt. Callers hold <see cref="_shelterLock"/>.</summary>
         private IReadOnlyList<BrokenBuilding> UnrepairedBuildings(
             BrokenBuildingCatalog? broken, CityInfoSnapshot snapshot) =>
@@ -3986,6 +4078,43 @@ public sealed class BackendService : IDisposable
             .Select(building => building.Level)
             .DefaultIfEmpty(0u)
             .Max();
+
+        /// <summary>
+        /// A Headquarters level-up can change which ruins are repairable, so refusals from the old level
+        /// are cleared and the new ruins in the snapshot are sent for repair without a placement attempt.
+        /// </summary>
+        private void ReopenRuinsOnCastleLevelUp(CityInfoSnapshot snapshot)
+        {
+            var castleLevel = ShelterCastleLevel(snapshot);
+            if (castleLevel == 0)
+                return;
+
+            lock (_shelterLock)
+            {
+                var previous = _growUpObservedCastleLevel;
+                _growUpObservedCastleLevel = castleLevel;
+                if (previous == 0 || castleLevel <= previous)
+                    return;
+
+                _shelterRefused.RemoveWhere(entry =>
+                    entry.Kind is ShelterStepKind.Rebuild or ShelterStepKind.RebuildList);
+            }
+
+            Log($"Headquarters reached level {castleLevel}; re-checking ruins for repair.");
+        }
+
+        /// <summary>Building types whose only instance is a ruin in the unbuilt list; they are repaired, never placed.</summary>
+        private HashSet<uint> UnbuiltRuinTypes(CityInfoSnapshot snapshot)
+        {
+            var broken = GrowUpBrokenBuildings();
+            lock (_shelterLock)
+            {
+                return UnrepairedBuildings(broken, snapshot)
+                    .Select(ruin => ruin.Building.Type)
+                    .Where(type => snapshot.Buildings.All(building => building.Type != type))
+                    .ToHashSet();
+            }
+        }
 
         /// <summary>
         /// Send the next shelter-opening request, one at a time: claim a finished
@@ -4733,6 +4862,7 @@ public sealed class BackendService : IDisposable
                 _chessBoxes.Clear();
                 _rebuiltBuildingIds.Clear();
                 _rebuildListKnown = false;
+                _growUpObservedCastleLevel = 0;
                 _ksStageInfoKnown = false;
                 _ksClearedStages.Clear();
                 _ksSavedFormation.Clear();
@@ -7128,7 +7258,7 @@ public sealed class BackendService : IDisposable
         // wait, and the loop only acts again once the server says the work is
         // done (or the scheduled wake time passes and a fresh city snapshot
         // confirms it).
-        private void StartGrowUp(string? mode, bool research, bool heroes, bool useBagResources)
+        private void StartGrowUp(string? mode, bool research, bool heroes, bool useBagResources, bool rotationWindow = false)
         {
             var city = string.Equals(mode, "city", StringComparison.OrdinalIgnoreCase);
             if (!city && !research && !heroes)
@@ -7168,8 +7298,10 @@ public sealed class BackendService : IDisposable
                     _growUpCityEnabled = city;
                     _growUpResearchEnabled = research;
                     _growUpHeroesEnabled = heroes;
+                    _growUpCastleRecoveryPending = false;
                     _heroExpExhaustedUtcDate = null;
                     _growUpUseBagResources = useBagResources;
+                    _growUpRotationWindow = rotationWindow;
                     _growUpProbePending = true;
                     _growUpNextActionAt = 0;
                     _growUpPlannedVersion = -1;
@@ -7191,6 +7323,7 @@ public sealed class BackendService : IDisposable
                     _growUpHeroFailures.Clear();
                     _growUpHeroNotOwned.Clear();
                     _growUpHeroLevelCapped.Clear();
+                    _growUpUpgradePending = null;
                     _growUpHeroPending = null;
                     _growUpResourceOperation = null;
                     _growUpDeniedResourceActionKey = null;
@@ -7237,9 +7370,11 @@ public sealed class BackendService : IDisposable
                 _growUpCityEnabled = false;
                 _growUpResearchEnabled = false;
                 _growUpHeroesEnabled = false;
+                _growUpRotationWindow = false;
                 _growUpProbePending = false;
                 _growUpSent = null;
                 _growUpSentCreate = null;
+                _growUpCastleRecoveryPending = false;
                 if (_growUpHeroPending is not null)
                 {
                     _growUpHeroStateUnknown = true;
@@ -7399,16 +7534,24 @@ public sealed class BackendService : IDisposable
             // are never blocked by the city probe below.
             bool researchEnabled;
             bool heroesEnabled;
+            bool rotationWindow;
             lock (_growUpLock)
             {
                 researchEnabled = _growUpResearchEnabled;
                 heroesEnabled = _growUpHeroesEnabled;
+                rotationWindow = _growUpRotationWindow;
             }
 
+            GrowUpRadarTick(game);
             if (researchEnabled)
                 GrowUpResearchTick(game);
             if (heroesEnabled)
+            {
                 GrowUpHeroTick(game);
+                GrowUpHeroUpgradeTick(game);
+            }
+            if (heroesEnabled || rotationWindow)
+                GrowUpFreeHeroSearchTick(game);
 
             bool cityEnabled;
             lock (_growUpLock)
@@ -7436,8 +7579,15 @@ public sealed class BackendService : IDisposable
                     if (_growUpFurniturePendingBuildingType == pendingFurnitureType)
                     {
                         _growUpFurniturePendingBuildingType = null;
-                        _growUpRejectedBuildingTypes.Add(pendingFurnitureType.Value);
-                        _growUpRejectedUntil[pendingFurnitureType.Value] = Monotonic.Now + 10 * 60;
+                        if (pendingFurnitureType == CityGrowthPlanner.CastleBuildingType)
+                        {
+                            _growUpCastleRecoveryPending = true;
+                        }
+                        else
+                        {
+                            _growUpRejectedBuildingTypes.Add(pendingFurnitureType.Value);
+                            _growUpRejectedUntil[pendingFurnitureType.Value] = Monotonic.Now + 10 * 60;
+                        }
                     }
                 }
                 Log($"No reply arrived for the interior-furniture upgrade of {GrowUpBuildingName(pendingFurnitureType.Value)}; temporarily skipping this building.", "warn");
@@ -7618,6 +7768,8 @@ public sealed class BackendService : IDisposable
                 }
 
                 var balances = new CityResourceBalances(player.Food, player.Wood, player.Steel, player.Oil);
+                ReopenRuinsOnCastleLevelUp(planningSnapshot);
+                var unbuiltRuinTypes = UnbuiltRuinTypes(planningSnapshot);
                 if (TryAdvanceShelterAreas(game, planningSnapshot, balances))
                     return;
 
@@ -7641,9 +7793,13 @@ public sealed class BackendService : IDisposable
                         ? _growUpRejectedUntil.Values.Min()
                         : null;
                 }
+                rejectedTypes.UnionWith(unbuiltRuinTypes);
 
                 foreach (var buildingType in placementChecks)
                 {
+                    // A ruin is repaired with the wrench; placing it on empty ground would be refused.
+                    if (unbuiltRuinTypes.Contains(buildingType))
+                        continue;
                     if (!planningSnapshot.Buildings.Any(building => building.Type == buildingType))
                     {
                         Log($"GrowUP confirmed {GrowUpBuildingName(buildingType)} is absent; attempting placement once.", "warn");
@@ -7657,6 +7813,34 @@ public sealed class BackendService : IDisposable
                         Log($"GrowUP confirmed {GrowUpBuildingName(buildingType)} is present; skipping the refused upgrade temporarily.", "debug");
                     }
                 }
+                bool castleRecovery;
+                lock (_growUpLock)
+                {
+                    castleRecovery = _growUpCastleRecoveryPending;
+                    _growUpCastleRecoveryPending = false;
+                }
+                if (castleRecovery)
+                {
+                    if (CityGrowthPlanner.FindMissingBaseBuilding(planningSnapshot, catalog, rejectedTypes) is { } baseBuilding)
+                    {
+                        Log($"GrowUP: the headquarters was refused (5206) after its furniture rounds; building missing base building {GrowUpBuildingName(baseBuilding.BuildingId)} first.");
+                        TrySendGrowCreate(game, baseBuilding, planningSnapshot, catalog, balances);
+                        return;
+                    }
+
+                    var castleRetryAt = Monotonic.Now + 10 * 60;
+                    lock (_growUpLock)
+                    {
+                        _growUpRejectedBuildingTypes.Add(CityGrowthPlanner.CastleBuildingType);
+                        _growUpRejectedUntil[CityGrowthPlanner.CastleBuildingType] = castleRetryAt;
+                    }
+                    rejectedTypes.Add(CityGrowthPlanner.CastleBuildingType);
+                    earliestTemporaryRetryAt = earliestTemporaryRetryAt is { } knownRetryAt
+                        ? Math.Min(knownRetryAt, castleRetryAt)
+                        : castleRetryAt;
+                    Log("GrowUP: no missing base buildings are left; the headquarters is temporarily skipped for ten minutes.", "warn");
+                }
+
                 var recommendation = CityGrowthPlanner.RecommendNext(
                     planningSnapshot, balances, catalog, rejectedTypes);
                 if (recommendation is null)
@@ -8304,6 +8488,21 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
+            if (IsUnrepairedRuinType(buildingType, snapshot))
+            {
+                lock (_growUpLock)
+                {
+                    _growUpRejectedBuildingTypes.Add(buildingType);
+                    _growUpRejectedUntil[buildingType] = Monotonic.Now + 10 * 60;
+                }
+                EmitGrowUpState(true, "temporarily_blocked",
+                    $"{name} (#{buildingType}) is a ruin waiting for its wrench repair; GrowUP will not place it on an empty tile.",
+                    buildingType, 1,
+                    buildingName: name);
+                ScheduleGrowUp(60);
+                return;
+            }
+
             (uint Type, int X, int Y)? sentCreate;
             HashSet<(uint BuildingType, int X, int Y)> rejected;
             lock (_growUpLock)
@@ -8426,6 +8625,12 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
+            if (reply.ErrorCode == RuinPlacementErrorCode || reply.ErrorCode == RuinExistsErrorCode)
+            {
+                HandleRuinPlacementRefusal(reply.BuildingType, reply.ErrorCode, name);
+                return;
+            }
+
             int failures;
             lock (_growUpLock)
             {
@@ -8454,6 +8659,53 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
+            ScheduleGrowUp(2);
+        }
+
+        /// <summary>
+        /// The server refuses a fresh placement because the building already stands as a ruin.
+        /// Sends the wrench repair for that ruin instead of trying neighbouring tiles; when no
+        /// repairable instance is known, the type is skipped for ten minutes.
+        /// </summary>
+        private void HandleRuinPlacementRefusal(uint buildingType, int errorCode, string name)
+        {
+            lock (_growUpLock)
+            {
+                if (_growUpSentCreate is { } sentRuin && sentRuin.Type == buildingType)
+                    _growUpSentCreate = null;
+                _growUpRejectedBuildingTypes.Add(buildingType);
+                _growUpRejectedUntil[buildingType] = Monotonic.Now + 10 * 60;
+            }
+
+            var snapshot = _citySnapshot;
+            var game = _game;
+            BrokenBuilding? ruin = null;
+            if (snapshot is not null)
+            {
+                var broken = GrowUpBrokenBuildings();
+                lock (_shelterLock)
+                    ruin = UnrepairedBuildings(broken, snapshot)
+                        .FirstOrDefault(candidate => candidate.Rule.BuildingType == buildingType);
+            }
+
+            if (ruin is { } found && game is not null)
+            {
+                try
+                {
+                    game.Send(Protocol.BuildRebuildingRequest(found.Building.Id));
+                    Log($"The server refused to place {name} (error {errorCode}); it stands as a ruin, " +
+                        $"so its wrench repair was sent for instance {found.Building.Id} instead of neighbouring tiles.");
+                    ScheduleGrowUp(5);
+                    return;
+                }
+                catch (Exception exception) when (exception is IOException or ObjectDisposedException or SocketException)
+                {
+                    Log($"Could not send the wrench repair for {name}: {exception.Message}", "warn");
+                }
+            }
+
+            Log($"The server refused to place {name} (error {errorCode}) and no repairable ruin was found; " +
+                "skipping it for ten minutes instead of trying neighbouring tiles.", "warn");
             ScheduleGrowUp(2);
         }
 
@@ -8528,7 +8780,9 @@ public sealed class BackendService : IDisposable
             var requestDetails = attempt is { } attempted
                 ? $" (level {attempted.FromLevel} to {attempted.Level}, worker {attempted.QueueIndex + 1})"
                 : string.Empty;
-            if (reply.ErrorCode == 5202)
+            // The Headquarters refusing with 5206 gets the same furniture-first recovery as 5202.
+            bool castleRefused = reply.ErrorCode == 5206 && refusedType == CityGrowthPlanner.CastleBuildingType;
+            if (reply.ErrorCode == 5202 || castleRefused)
             {
                 ulong furnitureBuildingId = attempt?.BuildingInstanceId ?? 0;
                 if (furnitureBuildingId == 0)
@@ -8537,6 +8791,8 @@ public sealed class BackendService : IDisposable
                         furnitureBuildingId = _citySnapshot?.Buildings
                             .FirstOrDefault(building => building.Type == refusedType)?.Id ?? 0;
                 }
+                if (furnitureBuildingId == 0 && castleRefused)
+                    furnitureBuildingId = 1;
 
                 bool tryFurnitureUpgrade;
                 int furnitureRound;
@@ -8552,6 +8808,11 @@ public sealed class BackendService : IDisposable
                         _growUpFurniturePendingBuildingType = refusedType;
                         _growUpFurniturePendingSentAt = Monotonic.Now;
                     }
+                    else if (refusedType == CityGrowthPlanner.CastleBuildingType)
+                    {
+                        // Furniture rounds are spent: the planner builds missing base buildings instead.
+                        _growUpCastleRecoveryPending = true;
+                    }
                     else if (refusedType != 0)
                     {
                         _growUpRejectedBuildingTypes.Add(refusedType);
@@ -8565,7 +8826,7 @@ public sealed class BackendService : IDisposable
                     {
                         furnitureGame.Send(Protocol.BuildNewbieKsTownFullUpgradeFurnitureRequest(
                             furnitureBuildingId, Array.Empty<ulong>()));
-                        Log($"GrowUP received error 5202 for {GrowUpBuildingName(refusedType)}{requestDetails}; sent full interior-furniture upgrade round {furnitureRound} of {GrowUpFurnitureRoundsPerBuildingLimit} for building instance {furnitureBuildingId} (type {refusedType}) before retrying.", "warn");
+                Log($"GrowUP received error {reply.ErrorCode} for {GrowUpBuildingName(refusedType)}{requestDetails}; sent full interior-furniture upgrade round {furnitureRound} of {GrowUpFurnitureRoundsPerBuildingLimit} for building instance {furnitureBuildingId} (type {refusedType}) before retrying.", "warn");
                         EmitGrowUpState(true, "upgrading_furniture",
                             $"Upgrading interior furniture for {GrowUpBuildingName(refusedType)} after server error 5202.",
                             refusedType, buildingName: GrowUpBuildingName(refusedType));
@@ -8576,8 +8837,15 @@ public sealed class BackendService : IDisposable
                         lock (_growUpLock)
                         {
                             _growUpFurniturePendingBuildingType = null;
-                            _growUpRejectedBuildingTypes.Add(refusedType);
-                            _growUpRejectedUntil[refusedType] = Monotonic.Now + 10 * 60;
+                            if (refusedType == CityGrowthPlanner.CastleBuildingType)
+                            {
+                                _growUpCastleRecoveryPending = true;
+                            }
+                            else
+                            {
+                                _growUpRejectedBuildingTypes.Add(refusedType);
+                                _growUpRejectedUntil[refusedType] = Monotonic.Now + 10 * 60;
+                            }
                         }
                         Log($"Could not send the interior-furniture upgrade for {GrowUpBuildingName(refusedType)}: {exception.Message}", "warn");
                         ScheduleGrowUp(1);
@@ -8585,7 +8853,9 @@ public sealed class BackendService : IDisposable
                 }
                 else
                 {
-                    Log($"GrowUP received error 5202 for {GrowUpBuildingName(refusedType)}{requestDetails}; all {GrowUpFurnitureRoundsPerBuildingLimit} furniture-upgrade rounds are used or unavailable, so the building is temporarily skipped.", "warn");
+                    Log(castleRefused
+                        ? $"GrowUP received error 5206 for the headquarters{requestDetails}; furniture rounds are used or unavailable, so GrowUP will build missing base buildings instead."
+                        : $"GrowUP received error {reply.ErrorCode} for {GrowUpBuildingName(refusedType)}{requestDetails}; all {GrowUpFurnitureRoundsPerBuildingLimit} furniture-upgrade rounds are used or unavailable, so the building is temporarily skipped.", "warn");
                     ScheduleGrowUp(1);
                 }
                 return;
@@ -8660,6 +8930,10 @@ public sealed class BackendService : IDisposable
                         _growUpRejectedBuildingTypes.Remove(type);
                         _growUpRejectedUntil.Remove(type);
                         _growUpPlacementCheckTypes.Remove(type);
+                    }
+                    else if (type == CityGrowthPlanner.CastleBuildingType)
+                    {
+                        _growUpCastleRecoveryPending = true;
                     }
                     else
                     {
@@ -8812,7 +9086,7 @@ public sealed class BackendService : IDisposable
         {
             try
             {
-                return GrowUpCityCatalog().Find(buildingType, level);
+                return CityGrowthPlanner.FindRule(GrowUpCityCatalog(), buildingType, level);
             }
             catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException)
             {
@@ -9604,6 +9878,458 @@ public sealed class BackendService : IDisposable
             ScheduleGrowUpHero(2.5);
         }
 
+        /// <summary>
+        /// Free hero searches on the server's own timers. A search is sent only once its notice's
+        /// next time has passed, and each due time is consumed when sent, so it is never a paid search.
+        /// </summary>
+        private void GrowUpFreeHeroSearchTick(GameClient game)
+        {
+            uint requestType;
+            lock (_growUpLock)
+            {
+                var now = Monotonic.Now;
+                if (_heroSearchPendingType != 0 && now - _heroSearchSentAt < 15)
+                    return;
+
+                var unixNow = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var normalDue = _heroNormalSearchAt is { } normalAt && unixNow >= normalAt;
+                var advancedDue = _heroAdvancedSearchAt is { } advancedAt && unixNow >= advancedAt;
+                if (!normalDue && !advancedDue)
+                    return;
+
+                if (normalDue)
+                {
+                    requestType = 1;
+                    _heroNormalSearchAt = null;
+                }
+                else if (!_heroAdvancedSearchReady)
+                {
+                    requestType = 3;
+                }
+                else
+                {
+                    requestType = 2;
+                    _heroAdvancedSearchAt = null;
+                    _heroAdvancedSearchReady = false;
+                }
+
+                _heroSearchPendingType = requestType;
+                _heroSearchSentAt = now;
+            }
+
+            try
+            {
+                game.Send(requestType == 3
+                    ? Protocol.BuildAdvanceRecruitRewardInfoRequest()
+                    : Protocol.BuildHeroRecruitRequest(requestType));
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException
+                                               or SocketException or InvalidOperationException)
+            {
+                lock (_growUpLock)
+                {
+                    if (_heroSearchPendingType == requestType)
+                        _heroSearchPendingType = 0;
+                }
+
+                return;
+            }
+
+            Log(requestType switch
+            {
+                1 => "Free normal hero search sent.",
+                2 => "Free advanced hero search sent.",
+                _ => "Advanced hero search: reward info requested before the free search."
+            }, "info");
+        }
+
+        private void HandleHeroRecruitNotice(byte[] body, bool advanced)
+        {
+            ulong nextAt;
+            try
+            {
+                nextAt = Protocol.ParseHeroRecruitNextTimestamp(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the hero search notice: {exception.Message}", "warn");
+                return;
+            }
+
+            if (nextAt == 0)
+                return;
+            lock (_growUpLock)
+            {
+                if (advanced)
+                    _heroAdvancedSearchAt = nextAt;
+                else
+                    _heroNormalSearchAt = nextAt;
+            }
+        }
+
+        private void HandleHeroRecruitReply()
+        {
+            lock (_growUpLock)
+            {
+                if (_heroSearchPendingType is 1 or 2)
+                    _heroSearchPendingType = 0;
+            }
+        }
+
+        private void HandleAdvanceRecruitRewardInfoReply()
+        {
+            lock (_growUpLock)
+            {
+                if (_heroSearchPendingType != 3)
+                    return;
+                _heroSearchPendingType = 0;
+                _heroAdvancedSearchReady = true;
+            }
+        }
+
+        /// <summary>
+        /// Named hero fragments upgrade a hero's skill, and a hero capped by error 5638 is ranked up with the
+        /// farm star recipe. Universal fragments and universal stars are never used here.
+        /// </summary>
+        private void GrowUpHeroUpgradeTick(GameClient game)
+        {
+            var now = Monotonic.Now;
+            (ulong HeroId, bool Star, double SentAt)? expired = null;
+            lock (_growUpLock)
+            {
+                if (_growUpUpgradePending is { } inFlight)
+                {
+                    if (now - inFlight.SentAt < UpgradeReplyTimeoutSeconds)
+                        return;
+                    _growUpUpgradePending = null;
+                    SetUpgradeCooldownLocked(inFlight.HeroId, inFlight.Star, now + UpgradeRejectCooldownSeconds);
+                    expired = inFlight;
+                }
+            }
+            if (expired is { } timedOut)
+            {
+                Log($"No reply to the {(timedOut.Star ? "star" : "skill")} upgrade for {GrowUpHeroName(timedOut.HeroId)}; " +
+                    $"it is retried after {UpgradeRejectCooldownSeconds / 60:0} minutes.", "warn");
+                return;
+            }
+
+            HeroRecord[] roster;
+            bool rosterKnown;
+            lock (_bountyLock)
+            {
+                roster = _heroes.ToArray();
+                rosterKnown = _heroRosterKnown;
+            }
+            if (!rosterKnown || roster.Length == 0)
+                return;
+
+            Dictionary<uint, ulong> bag;
+            bool bagKnown;
+            lock (_itemLock)
+            {
+                bagKnown = _bagKnown;
+                bag = new Dictionary<uint, ulong>(_bagItems);
+            }
+            if (!bagKnown)
+                return;
+
+            Dictionary<ulong, ulong> cappedStars;
+            Dictionary<ulong, double> skillNextAt;
+            Dictionary<ulong, double> starNextAt;
+            lock (_growUpLock)
+            {
+                cappedStars = new Dictionary<ulong, ulong>(_growUpHeroLevelCapped);
+                skillNextAt = new Dictionary<ulong, double>(_growUpSkillNextAt);
+                starNextAt = new Dictionary<ulong, double>(_growUpStarNextAt);
+            }
+
+            // A capped hero cannot take EXP until its star is raised, so stars come before skills.
+            var starHero = roster.FirstOrDefault(hero =>
+                cappedStars.TryGetValue(hero.Id, out var cappedStar) && cappedStar == hero.Star &&
+                now >= starNextAt.GetValueOrDefault(hero.Id) &&
+                FarmStarRecipe.All(item => bag.GetValueOrDefault(item.ItemId) >= item.Count));
+            if (starHero is not null)
+            {
+                SendGrowUpUpgrade(game, starHero.Id, star: true,
+                    Protocol.BuildUpgradeStarRequest(starHero.Id, FarmStarRecipe),
+                    $"Raising the star of {GrowUpHeroName(starHero.Id)} with the farm star recipe…");
+                return;
+            }
+
+            var skillHero = roster.FirstOrDefault(hero =>
+            {
+                var fragment = NamedFragmentItemId(hero.Id);
+                return fragment != 0 && bag.GetValueOrDefault(fragment) > 0 &&
+                       now >= skillNextAt.GetValueOrDefault(hero.Id);
+            });
+            if (skillHero is not null)
+            {
+                SendGrowUpUpgrade(game, skillHero.Id, star: false,
+                    Protocol.BuildUpgradeSkillRequest(skillHero.Id, NamedFragmentSkillId(skillHero.Id)),
+                    $"Upgrading a skill of {GrowUpHeroName(skillHero.Id)} with its named fragment…");
+            }
+        }
+
+        /// <summary>Named fragment of a hero (51024 for hero 1024). Returns 0 when the id falls outside the 51xxx range.</summary>
+        private static uint NamedFragmentItemId(ulong heroId)
+        {
+            var itemId = 50000 + heroId;
+            return itemId is >= 51000 and <= 51999 ? (uint)itemId : 0;
+        }
+
+        /// <summary>Skill sent with a named fragment: hero id times ten plus slot 1, matching the captured hero 1024 request (10241).</summary>
+        private static ulong NamedFragmentSkillId(ulong heroId) => heroId * 10 + 1;
+
+        private void SendGrowUpUpgrade(GameClient game, ulong heroId, bool star, byte[] request, string status)
+        {
+            var now = Monotonic.Now;
+            lock (_growUpLock)
+                _growUpUpgradePending = (heroId, star, now);
+
+            try
+            {
+                game.Send(request);
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException
+                                               or SocketException or InvalidOperationException)
+            {
+                lock (_growUpLock)
+                {
+                    if (_growUpUpgradePending is { } pending && pending.SentAt == now)
+                        _growUpUpgradePending = null;
+                }
+
+                return;
+            }
+
+            EmitGrowUpState(true, "hero_upgrading", status, heroName: GrowUpHeroName(heroId));
+        }
+
+        private void HandleUpgradeReply(byte[] body, bool star)
+        {
+            ulong code;
+            try
+            {
+                code = Protocol.ParseUpgradeReplyCode(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the hero {(star ? "star" : "skill")} upgrade reply: {exception.Message}", "warn");
+                return;
+            }
+
+            var kind = star ? "star" : "skill";
+            var now = Monotonic.Now;
+            (ulong HeroId, bool Star, double SentAt) pending;
+            lock (_growUpLock)
+            {
+                if (_growUpUpgradePending is not { } inFlight || inFlight.Star != star)
+                    return;
+                _growUpUpgradePending = null;
+                pending = inFlight;
+                if (code == 1)
+                    SetUpgradeCooldownLocked(pending.HeroId, star,
+                        now + (star ? StarUpgradeSuccessCooldownSeconds : SkillUpgradeSuccessCooldownSeconds));
+                else
+                    SetUpgradeCooldownLocked(pending.HeroId, star, now + UpgradeRejectCooldownSeconds);
+            }
+
+            var heroName = GrowUpHeroName(pending.HeroId);
+            if (code != 1)
+            {
+                Log($"The server refused the {kind} upgrade for {heroName} (code {code}); " +
+                    $"it is retried after {UpgradeRejectCooldownSeconds / 60:0} minutes.", "warn");
+                return;
+            }
+
+            // The accepted upgrade consumed its fragments; debit them now so the next tick does not reuse them.
+            var consumed = star ? FarmStarRecipe : new[] { (NamedFragmentItemId(pending.HeroId), 1u) };
+            lock (_itemLock)
+            {
+                foreach (var (itemId, count) in consumed)
+                {
+                    var have = _bagItems.GetValueOrDefault(itemId);
+                    _bagItems[itemId] = have > count ? have - count : 0;
+                }
+            }
+            Log($"The {kind} upgrade for {heroName} was accepted.", "info");
+        }
+
+        private void SetUpgradeCooldownLocked(ulong heroId, bool star, double nextAt)
+        {
+            if (star)
+                _growUpStarNextAt[heroId] = nextAt;
+            else
+                _growUpSkillNextAt[heroId] = nextAt;
+        }
+
+        /// <summary>
+        /// Collects finished Radar Station quests once per 12-hour UTC cycle (00:00 and 12:00 UTC) and every
+        /// ten minutes during the rotation window. Only rewards are sent; marches to radar points are not automated.
+        /// </summary>
+        private void GrowUpRadarTick(GameClient game)
+        {
+            var city = _citySnapshot;
+            if (city is null || !city.Buildings.Any(building => building.Type == RadarStationBuildingType))
+                return;
+
+            var now = Monotonic.Now;
+            var cycle = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / RadarCycleSeconds;
+            (ulong RadarId, double SentAt)? timedOut = null;
+            RadarQuest? next = null;
+            var waiting = false;
+            var collecting = false;
+            var cycleDue = false;
+            var inProgress = 0;
+            lock (_growUpLock)
+            {
+                if (_radarRewardPending is { } pending)
+                {
+                    if (now - pending.SentAt < RadarRewardTimeoutSeconds)
+                        waiting = true;
+                    else
+                    {
+                        _radarRewardPending = null;
+                        timedOut = pending;
+                    }
+                }
+
+                cycleDue = _radarCycleCollected != cycle;
+                var rotationDue = _growUpRotationWindow && now >= _radarRotationCheckAt;
+                collecting = !waiting && (cycleDue || rotationDue);
+                if (collecting)
+                {
+                    if (rotationDue)
+                        _radarRotationCheckAt = now + RadarRotationCheckSeconds;
+                    next = _radarQuests.Values.Where(quest => quest.IsComplete)
+                        .OrderBy(quest => quest.RadarId)
+                        .FirstOrDefault();
+                    inProgress = _radarQuests.Values.Count(quest => quest.IsAccepted);
+                    if (next is null && cycleDue)
+                        _radarCycleCollected = cycle;
+                    if (next is not null)
+                        _radarRewardPending = (next.RadarId, now);
+                }
+            }
+
+            if (timedOut is { } expired)
+                Log($"No reply to the reward of radar quest #{expired.RadarId}; it is retried on the next collection.", "warn");
+            if (!collecting)
+                return;
+            if (next is null)
+            {
+                if (inProgress > 0)
+                    Log($"Radar: {inProgress} quest(s) in progress; marches to radar points are not automated.", "info");
+                return;
+            }
+
+            try
+            {
+                game.Send(Protocol.BuildRadarRewardRequest(next.RadarId));
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException
+                                               or SocketException or InvalidOperationException)
+            {
+                lock (_growUpLock)
+                {
+                    if (_radarRewardPending is { } pending && pending.RadarId == next.RadarId)
+                        _radarRewardPending = null;
+                }
+
+                return;
+            }
+
+            Log($"Collecting the reward of radar quest #{next.RadarId}…", "info");
+        }
+
+        private void HandleRadarAllInfoNotice(byte[] body)
+        {
+            IReadOnlyList<RadarQuest> quests;
+            try
+            {
+                quests = Protocol.ParseRadarAllInfoNotice(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the radar overview: {exception.Message}", "warn");
+                return;
+            }
+
+            lock (_growUpLock)
+            {
+                _radarQuests.Clear();
+                foreach (var quest in quests)
+                    _radarQuests[quest.RadarId] = quest;
+            }
+        }
+
+        private void HandleRadarInfoNotice(byte[] body)
+        {
+            RadarQuest? quest;
+            try
+            {
+                quest = Protocol.ParseRadarInfoNotice(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the radar quest update: {exception.Message}", "warn");
+                return;
+            }
+
+            if (quest is null)
+                return;
+            lock (_growUpLock)
+                _radarQuests[quest.RadarId] = quest;
+        }
+
+        private void HandleDelRadarNotice(byte[] body)
+        {
+            ulong radarId;
+            try
+            {
+                radarId = Protocol.ParseDelRadarNotice(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the radar removal notice: {exception.Message}", "warn");
+                return;
+            }
+
+            lock (_growUpLock)
+                _radarQuests.Remove(radarId);
+        }
+
+        private void HandleRadarRewardReply(byte[] body)
+        {
+            (ulong RadarId, ulong ErrorCode) reply;
+            try
+            {
+                reply = Protocol.ParseRadarRewardReply(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the radar reward reply: {exception.Message}", "warn");
+                return;
+            }
+
+            (ulong RadarId, double SentAt)? pending;
+            lock (_growUpLock)
+            {
+                if (_radarRewardPending is not { } inFlight || (reply.RadarId != 0 && reply.RadarId != inFlight.RadarId))
+                    return;
+                pending = inFlight;
+                _radarRewardPending = null;
+                if (reply.ErrorCode == 0)
+                    _radarQuests.Remove(inFlight.RadarId);
+            }
+
+            var radarId = pending.Value.RadarId;
+            if (reply.ErrorCode == 0)
+                Log($"Collected the reward of radar quest #{radarId}.", "info");
+            else
+                Log($"The server refused the reward of radar quest #{radarId} (code {reply.ErrorCode}).", "warn");
+        }
+
         private string GrowUpHeroName(ulong heroId) =>
             FarmNameBook.Hero(heroId) is { Length: > 0 } name ? name : $"#{heroId}";
 
@@ -10327,7 +11053,7 @@ public sealed class BackendService : IDisposable
                     try
                     {
                         if (mapRefreshRequired ||
-                            DateTime.UtcNow - _farmLastMapRequestUtc >= TimeSpan.FromSeconds(60))
+                            DateTime.UtcNow - _farmLastMapRequestUtc >= TimeSpan.FromSeconds(300))
                         {
                             // Back off harder when the server actively rejects the
                             // refresh: do not re-request every 15 seconds.
@@ -17000,6 +17726,36 @@ public sealed class BackendService : IDisposable
                 case Protocol.ItemUseReply:
                     HandleItemUseReply(body);
                     break;
+                case Protocol.HeroRecruitReply:
+                    HandleHeroRecruitReply();
+                    break;
+                case Protocol.HeroNormalRecruitNotice:
+                    HandleHeroRecruitNotice(body, advanced: false);
+                    break;
+                case Protocol.HeroAdvancedRecruitNotice:
+                    HandleHeroRecruitNotice(body, advanced: true);
+                    break;
+                case Protocol.AdvanceRecruitRewardInfoReply:
+                    HandleAdvanceRecruitRewardInfoReply();
+                    break;
+                case Protocol.UpgradeSkillReply:
+                    HandleUpgradeReply(body, star: false);
+                    break;
+                case Protocol.UpgradeStarReply:
+                    HandleUpgradeReply(body, star: true);
+                    break;
+                case Protocol.RadarAllInfoNotice:
+                    HandleRadarAllInfoNotice(body);
+                    break;
+                case Protocol.RadarInfoNotice:
+                    HandleRadarInfoNotice(body);
+                    break;
+                case Protocol.DelRadarNotice:
+                    HandleDelRadarNotice(body);
+                    break;
+                case Protocol.RadarRewardReply:
+                    HandleRadarRewardReply(body);
+                    break;
                 case Protocol.UpdateItemNotice:
                     try
                     {
@@ -18345,13 +19101,7 @@ public sealed class BackendService : IDisposable
             }
 
             Disconnect();
-            try
-            {
-                _queue.CompleteAdding();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
+            CloseCommands();
 
             // The feature loops sleep between ticks: wake them so each one
             // sees its stop flag now instead of after its sleep. The event

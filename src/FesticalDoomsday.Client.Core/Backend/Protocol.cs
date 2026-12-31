@@ -46,6 +46,14 @@ public sealed class PbField
     public string Text() => Data.Length == 0 ? string.Empty : Encoding.UTF8.GetString(Data);
 }
 
+/// <summary>One Radar Station quest (<c>RadarData</c>). Status follows RadarStatus: 1 Accept, 2 Complete, 3 Destroy.</summary>
+public sealed record RadarQuest(ulong RadarId, ulong ConfigId, uint Status)
+{
+    public bool IsAccepted => Status == 1;
+
+    public bool IsComplete => Status == 2;
+}
+
 /// <summary>An Alliance (guild) record as returned by the search / recommend list replies.</summary>
 public sealed class GuildInfo
 {
@@ -1100,6 +1108,21 @@ public static class Protocol
     public const ushort TaskOpenChapterNotice = 0x290D;
     public const ushort TaskChapterAwardRequest = 0x290E;
     public const ushort TaskChapterAwardReply = 0x290F;
+    public const ushort HeroRecruitRequest = 0x2909;
+    public const ushort HeroRecruitReply = 0x290A;
+    public const ushort HeroNormalRecruitNotice = 0x290B;
+    public const ushort HeroAdvancedRecruitNotice = 0x290C;
+    public const ushort AdvanceRecruitRewardInfoRequest = 0x2DA9;
+    public const ushort AdvanceRecruitRewardInfoReply = 0x2DAA;
+    public const ushort UpgradeSkillRequest = 0x2822;
+    public const ushort UpgradeSkillReply = 0x2823;
+    public const ushort UpgradeStarRequest = 0x2852;
+    public const ushort UpgradeStarReply = 0x2853;
+    public const ushort RadarAllInfoNotice = 0x2BF9;
+    public const ushort RadarInfoNotice = 0x2BFB;
+    public const ushort DelRadarNotice = 0x2BFC;
+    public const ushort RadarRewardRequest = 0x2BFF;
+    public const ushort RadarRewardReply = 0x2C00;
     public const ushort TaskBranchTaskUpdateNotice = 0x2938;
     public const ushort TaskBranchTaskAwardRequest = 0x2939;
     public const ushort TaskBranchTaskAwardReply = 0x293A;
@@ -1948,6 +1971,32 @@ public static class Protocol
 
     public static byte[] BuildTaskChapterAwardRequest() => Pack(TaskChapterAwardRequest);
 
+    /// <summary>Type 1 is the normal free search, type 2 the advanced one.</summary>
+    public static byte[] BuildHeroRecruitRequest(uint type) =>
+        Pack(HeroRecruitRequest, FVarint(LayoutField("MsgCL2GSRecruitRequest", "Type", 1), type));
+
+    public static byte[] BuildAdvanceRecruitRewardInfoRequest() => Pack(AdvanceRecruitRewardInfoRequest);
+
+    /// <summary>Upgrades one skill of a hero with that hero's named fragment (HeroId 1, SkillId 2).</summary>
+    public static byte[] BuildUpgradeSkillRequest(ulong heroId, ulong skillId) =>
+        Pack(UpgradeSkillRequest, Concat(FVarint(1, heroId), FVarint(2, skillId)));
+
+    /// <summary>
+    /// Raises a hero's star: repeated stack messages {ItemId 1, Count 2} in field 1 and the HeroId in field 2.
+    /// </summary>
+    public static byte[] BuildUpgradeStarRequest(ulong heroId, IReadOnlyList<(uint ItemId, uint Count)> items)
+    {
+        var parts = new List<byte[]>();
+        foreach (var (itemId, count) in items)
+            parts.Add(FMsg(1, FVarint(1, itemId), FVarint(2, count)));
+        parts.Add(FVarint(2, heroId));
+        return Pack(UpgradeStarRequest, Concat(parts.ToArray()));
+    }
+
+    /// <summary>Collects the reward of a completed Radar Station quest.</summary>
+    public static byte[] BuildRadarRewardRequest(ulong radarId) =>
+        Pack(RadarRewardRequest, FVarint(LayoutField("MsgCL2GSRadarRewardRequest", "RadarId", 1), radarId));
+
     public static byte[] BuildTaskBranchTaskAwardRequest(uint taskId)
     {
         if (taskId == 0)
@@ -2454,6 +2503,55 @@ public static class Protocol
         {
             return null;
         }
+    }
+
+    /// <summary>Next free search time (unix seconds), field 1 of the normal or advanced recruit notice; 0 when absent.</summary>
+    public static ulong ParseHeroRecruitNextTimestamp(byte[] body) =>
+        GetVarint(Parse(body), LayoutField("MsgGS2CLRecruitNotice", "NextTimestamp", 1));
+
+    /// <summary>Result field of the skill (0x2823) or star (0x2853) upgrade reply; 1 means accepted, anything else is a refusal code.</summary>
+    public static ulong ParseUpgradeReplyCode(byte[] body) =>
+        GetVarint(Parse(body), 1);
+
+    /// <summary>Decodes <c>RadarData</c> (fields 1 RadarId, 2 RadarConfigId, 3 Status).</summary>
+    public static RadarQuest ParseRadarData(byte[] body)
+    {
+        var fields = Parse(body);
+        return new RadarQuest(
+            GetVarint(fields, LayoutField("RadarData", "RadarId", 1)),
+            GetVarint(fields, LayoutField("RadarData", "RadarConfigId", 2)),
+            (uint)GetVarint(fields, LayoutField("RadarData", "Status", 3)));
+    }
+
+    /// <summary>Every quest in <c>MsgGS2CLRadarAllInfoNotice</c>, from its repeated Radars field.</summary>
+    public static IReadOnlyList<RadarQuest> ParseRadarAllInfoNotice(byte[] body)
+    {
+        var radarsField = LayoutField("MsgGS2CLRadarAllInfoNotice", "Radars", 5);
+        var quests = new List<RadarQuest>();
+        foreach (var field in Parse(body))
+        {
+            if (field.Number == radarsField && field.IsBytes)
+                quests.Add(ParseRadarData(field.Data));
+        }
+
+        return quests;
+    }
+
+    /// <summary>The quest in <c>MsgGS2CLRadarInfoNotice</c>, or null when the notice carries none.</summary>
+    public static RadarQuest? ParseRadarInfoNotice(byte[] body) =>
+        GetBytes(Parse(body), LayoutField("MsgGS2CLRadarInfoNotice", "Radar", 1)) is { } data
+            ? ParseRadarData(data)
+            : null;
+
+    public static ulong ParseDelRadarNotice(byte[] body) =>
+        GetVarint(Parse(body), LayoutField("MsgGS2CLDelRadarNotice", "RadarId", 1));
+
+    /// <summary>RadarId and error code (0 on success) of <c>MsgGS2CLRadarRewardReply</c>.</summary>
+    public static (ulong RadarId, ulong ErrorCode) ParseRadarRewardReply(byte[] body)
+    {
+        var fields = Parse(body);
+        return (GetVarint(fields, LayoutField("MsgGS2CLRadarRewardReply", "RadarId", 1)),
+                GetVarint(fields, LayoutField("MsgGS2CLRadarRewardReply", "ErrorCode", 99)));
     }
 
     /// <summary>

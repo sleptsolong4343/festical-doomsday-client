@@ -52,13 +52,13 @@
                           IsChecked="True" IsCheckedChanged="TargetCheck_Changed"
                           AutomationProperties.Name="{loc:Loc Key=GrowUpCity}" />
                 <CheckBox x:Name="UseBagResourcesCheck" Margin="22,0,0,0"
-                          Content="{loc:Loc Key=GrowUpUseBagResources}"
+                          Content="{loc:Loc Key=GrowUpUseBagResources}" IsChecked="True"
                           AutomationProperties.Name="{loc:Loc Key=GrowUpUseBagResources}" />
                 <CheckBox x:Name="ResearchCheck" Content="{loc:Loc Key=GrowUpResearch}"
-                          IsChecked="True" IsCheckedChanged="TargetCheck_Changed"
+                          IsCheckedChanged="TargetCheck_Changed"
                           AutomationProperties.Name="{loc:Loc Key=GrowUpResearch}" />
                 <CheckBox x:Name="HeroesCheck" Content="{loc:Loc Key=GrowUpHeroes}"
-                          IsChecked="True" IsCheckedChanged="TargetCheck_Changed"
+                          IsCheckedChanged="TargetCheck_Changed"
                           AutomationProperties.Name="{loc:Loc Key=GrowUpHeroes}" />
                 <Border Height="1" Background="{StaticResource LineBrush}" />
                 <TextBlock x:Name="StatusText" TextWrapping="Wrap" FontSize="12.5"

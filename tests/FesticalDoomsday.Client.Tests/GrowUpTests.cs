@@ -517,6 +517,108 @@ public class GrowUpTests
     }
 
     [Fact]
+    public void FindMissingBaseBuilding_ReturnsLevelOneBuildingWhosePrerequisitesAreMet()
+    {
+        var catalog = new CityGrowthCatalog(
+            1,
+            [
+                new CityBuildingLevelRule(1000, 1, 0, [], [], 2, "city_name1000"),
+                new CityBuildingLevelRule(1002, 1, 0, [], [new CityBuildingRequirement(1003, 1)], 2, "city_name1002"),
+                new CityBuildingLevelRule(1003, 1, 0, [], [], 2, "city_name1003")
+            ],
+            new Dictionary<uint, string>());
+        var snapshot = new CityInfoSnapshot
+        {
+            Buildings = [new CityBuildingInfo(1, 1000, 1, 0, 0)],
+            Works = [],
+            CityKnown = true,
+            QueueKnown = true,
+            ErrorCode = 0
+        };
+
+        var missing = CityGrowthPlanner.FindMissingBaseBuilding(snapshot, catalog);
+
+        Assert.NotNull(missing);
+        Assert.Equal(1003u, missing.BuildingId);
+        Assert.Equal(1u, missing.Level);
+    }
+
+    [Fact]
+    public void FindMissingBaseBuilding_SkipsExistingAndTemporarilyRejectedBuildings()
+    {
+        var catalog = new CityGrowthCatalog(
+            1,
+            [
+                new CityBuildingLevelRule(1000, 1, 0, [], [], 2, "city_name1000"),
+                new CityBuildingLevelRule(1001, 1, 0, [], [], 2, "city_name1001"),
+                new CityBuildingLevelRule(1002, 1, 0, [], [], 2, "city_name1002"),
+                new CityBuildingLevelRule(1003, 1, 0, [], [], 2, "city_name1003"),
+                new CityBuildingLevelRule(1004, 1, 0, [], [], 2, "city_name1004")
+            ],
+            new Dictionary<uint, string>());
+        var snapshot = new CityInfoSnapshot
+        {
+            Buildings =
+            [
+                new CityBuildingInfo(1, 1000, 1, 0, 0),
+                new CityBuildingInfo(2, 1001, 1, 0, 0)
+            ],
+            Works = [],
+            CityKnown = true,
+            QueueKnown = true,
+            ErrorCode = 0
+        };
+
+        var withRejected = CityGrowthPlanner.FindMissingBaseBuilding(
+            snapshot, catalog, new HashSet<uint> { 1002 });
+        var allRejected = CityGrowthPlanner.FindMissingBaseBuilding(
+            snapshot, catalog, new HashSet<uint> { 1002, 1003, 1004 });
+
+        Assert.NotNull(withRejected);
+        Assert.Equal(1003u, withRejected.BuildingId);
+        Assert.Null(allRejected);
+    }
+
+    [Fact]
+    public void FindMissingBaseBuilding_NeverReturnsCastleAndReturnsNullWhenNothingIsMissing()
+    {
+        var catalog = new CityGrowthCatalog(
+            1,
+            [
+                new CityBuildingLevelRule(1000, 1, 0, [], [], 2, "city_name1000"),
+                new CityBuildingLevelRule(1001, 1, 0, [], [], 2, "city_name1001")
+            ],
+            new Dictionary<uint, string>());
+        var emptyCity = new CityInfoSnapshot
+        {
+            Buildings = [],
+            Works = [],
+            CityKnown = true,
+            QueueKnown = true,
+            ErrorCode = 0
+        };
+        var completeCity = new CityInfoSnapshot
+        {
+            Buildings =
+            [
+                new CityBuildingInfo(1, 1000, 1, 0, 0),
+                new CityBuildingInfo(2, 1001, 1, 0, 0)
+            ],
+            Works = [],
+            CityKnown = true,
+            QueueKnown = true,
+            ErrorCode = 0
+        };
+
+        var fromEmptyCity = CityGrowthPlanner.FindMissingBaseBuilding(emptyCity, catalog);
+        var fromCompleteCity = CityGrowthPlanner.FindMissingBaseBuilding(completeCity, catalog);
+
+        Assert.NotNull(fromEmptyCity);
+        Assert.Equal(1001u, fromEmptyCity.BuildingId);
+        Assert.Null(fromCompleteCity);
+    }
+
+    [Fact]
     public void CityGrowthPlanner_PreservesSelectedInstanceForRepeatedBuildingTypes()
     {
         var catalog = new CityGrowthCatalog(

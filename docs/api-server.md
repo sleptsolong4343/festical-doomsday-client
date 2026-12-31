@@ -111,7 +111,7 @@ OpenAPI: `GET /api/v1/openapi.json`.
 | Bounty spin | `POST /api/v1/accounts/bounty/spin` | `{ "account", "enabled" }` | `bounty_spin` |
 | Refinery start/query | `POST /api/v1/accounts/refinery/{start,query}` | `{ "account", "mode"? }` | `refinery_start` / `refinery_query` |
 | Refinery stop | `POST /api/v1/accounts/refinery/stop` | `{ "account" }` | `refinery_stop` |
-| GrowUP start | `POST /api/v1/accounts/growup/start` | `{ "account", "mode"?: "city", "research"?, "heroes"?, "useBagResources"? }` | `growup_start` |
+| GrowUP start | `POST /api/v1/accounts/growup/start` | `{ "account", "mode"?: "city", "useBagResources"? }` | `growup_start` |
 | GrowUP stop | `POST /api/v1/accounts/growup/stop` | `{ "account" }` | `growup_stop` |
 | GrowUP decision | `POST /api/v1/accounts/growup/resource-decision` | `{ "account", "requestId", "approved" }` | `growup_resource_decision` |
 | Transport info | `POST /api/v1/accounts/transport/info` | `{ "account" }` | `transport_info` |

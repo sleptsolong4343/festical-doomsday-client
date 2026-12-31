@@ -453,15 +453,21 @@ public class AvaloniaWindowSmokeTests
             try
             {
                 var city = window.FindControl<CheckBox>("CityCheck");
+                var research = window.FindControl<CheckBox>("ResearchCheck");
+                var heroes = window.FindControl<CheckBox>("HeroesCheck");
                 var useBagResources = window.FindControl<CheckBox>("UseBagResourcesCheck");
                 var start = window.FindControl<Button>("StartButton");
                 var buff = window.FindControl<TextBlock>("BuffText");
                 Assert.NotNull(city);
+                Assert.NotNull(research);
+                Assert.NotNull(heroes);
                 Assert.NotNull(useBagResources);
                 Assert.NotNull(start);
                 Assert.NotNull(buff);
                 Assert.True(city!.IsChecked);
-                Assert.False(useBagResources!.IsChecked);
+                Assert.False(research!.IsChecked);
+                Assert.False(heroes!.IsChecked);
+                Assert.True(useBagResources!.IsChecked);
                 Assert.Equal("Start", start!.Content);
 
                 AccountSession? started = null;
@@ -480,12 +486,11 @@ public class AvaloniaWindowSmokeTests
                 };
                 window.StopRequested += stoppedAccount => stopped = stoppedAccount;
 
-                useBagResources.IsChecked = true;
                 start.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert.Same(account, started);
                 Assert.True(startedCity);
-                Assert.True(startedResearch);
-                Assert.True(startedHeroes);
+                Assert.False(startedResearch);
+                Assert.False(startedHeroes);
                 Assert.True(startedUseBagResources);
 
                 window.ApplyState(true, "upgrading",

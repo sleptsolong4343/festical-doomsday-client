@@ -12,20 +12,19 @@ namespace FesticalDoomsday.Client.Wpf;
 
 /// <summary>
 /// WPF counterpart of the Avalonia GrowUP form: choose what to upgrade
-/// automatically (city buildings, the Research Lab queue, hero EXP feeding)
-/// and press Start. The backend places missing buildings itself, waits out
-/// each construction with the server's own queue times (buffs and alliance
-/// help included), researches one technology at a time, feeds heroes from
-/// the bag, and reports every step back through <see cref="ApplyState"/>;
+/// automatically (city buildings) and press Start. The backend places missing
+/// buildings itself, waits out each construction with the server's own queue
+/// times (buffs and alliance help included), and reports every step back
+/// through <see cref="ApplyState"/>;
 /// the session history arrives through <see cref="ApplyStats"/>.
 /// </summary>
 public sealed class GrowUpWindow : Window
 {
     private readonly AccountSession _account;
     private readonly CheckBox _cityCheck = new() { IsChecked = true };
-    private readonly CheckBox _useBagResourcesCheck = new();
-    private readonly CheckBox _researchCheck = new() { IsChecked = true };
-    private readonly CheckBox _heroesCheck = new() { IsChecked = true };
+    private readonly CheckBox _useBagResourcesCheck = new() { IsChecked = true };
+    private readonly CheckBox _researchCheck = new();
+    private readonly CheckBox _heroesCheck = new();
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _buff = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
     private readonly TextBlock _workers = new() { TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold };
@@ -64,14 +63,16 @@ public sealed class GrowUpWindow : Window
         _description.Margin = new Thickness(0, 0, 0, 14);
         root.Children.Add(_description);
 
-        foreach (var check in new[] { _cityCheck, _researchCheck, _heroesCheck })
+        foreach (var target in new[] { _cityCheck, _researchCheck, _heroesCheck })
         {
-            check.Checked += (_, _) => UpdateStartButton();
-            check.Unchecked += (_, _) => UpdateStartButton();
-            root.Children.Add(check);
+            target.Checked += (_, _) => UpdateStartButton();
+            target.Unchecked += (_, _) => UpdateStartButton();
         }
+        root.Children.Add(_cityCheck);
         _useBagResourcesCheck.Margin = new Thickness(22, 0, 0, 0);
-        root.Children.Insert(root.Children.IndexOf(_researchCheck), _useBagResourcesCheck);
+        root.Children.Add(_useBagResourcesCheck);
+        root.Children.Add(_researchCheck);
+        root.Children.Add(_heroesCheck);
 
         _status.Margin = new Thickness(0, 14, 0, 0);
         root.Children.Add(_status);
@@ -132,7 +133,7 @@ public sealed class GrowUpWindow : Window
     /// <summary>The account this form belongs to.</summary>
     public AccountSession Account => _account;
 
-    /// <summary>Raised by Start with the chosen targets (city, research, heroes).</summary>
+    /// <summary>Raised by Start with the selected targets and the bag-resources choice.</summary>
     public event Action<AccountSession, bool, bool, bool, bool>? StartRequested;
 
     /// <summary>Raised by the same button while GrowUP is running.</summary>
@@ -572,7 +573,8 @@ public sealed class GrowUpWindow : Window
         }
         if (AnyTargetChecked)
         {
-            StartRequested?.Invoke(_account,
+            StartRequested?.Invoke(
+                _account,
                 _cityCheck.IsChecked == true,
                 _researchCheck.IsChecked == true,
                 _heroesCheck.IsChecked == true,
