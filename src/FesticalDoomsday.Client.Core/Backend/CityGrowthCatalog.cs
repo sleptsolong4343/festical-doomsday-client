@@ -205,6 +205,11 @@ public static class CityGrowthPlanner
     // Headquarters upgrades never wait for these buildings, even if a catalog rule lists them.
     private static readonly HashSet<uint> CastleIgnoredPrerequisites = [1010, 1011, 1015, 1016];
 
+    // Decorations (ID 4000 and up) are never built to satisfy a base-building gap, and Ruby (resource type 1, id 1)
+    // is not in the balances, so a rule that costs Ruby can never become ready.
+    public const uint DecorativeBuildingMinId = 4000;
+    public const uint RubyResourceId = 1;
+
     public static bool IsComplete(CityInfoSnapshot city, CityGrowthCatalog catalog)
     {
         if (city.ErrorCode != 0 || !city.CityKnown || !city.QueueKnown ||
@@ -312,6 +317,7 @@ public static class CityGrowthPlanner
                      .Distinct())
         {
             if (buildingId == CastleBuildingType ||
+                buildingId >= DecorativeBuildingMinId ||
                 buildings.ContainsKey(buildingId) ||
                 queuedTypes.Contains(buildingId) ||
                 (temporarilyRejectedBuildingTypes?.Contains(buildingId) ?? false) ||
@@ -323,6 +329,9 @@ public static class CityGrowthPlanner
 
             var rule = catalog.Find(buildingId, 1);
             if (rule is null)
+                continue;
+            if (rule.Resources.Any(requirement =>
+                    requirement.Type == CityResourceBalances.BaseResourceType && requirement.Id == RubyResourceId))
                 continue;
             if (rule.Buildings.Any(requirement =>
                     !buildings.TryGetValue(requirement.BuildingId, out var prerequisite) ||

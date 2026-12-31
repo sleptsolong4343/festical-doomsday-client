@@ -2654,6 +2654,54 @@ public partial class MainWindow : Window
         SetStatus(Localizer.Instance.Format("TextRemovedAccountTheirGroups", targets.Count), "success");
     }
 
+    private async void DeleteSelectedAccountsMenu_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_guildActionRunning || _bulkConnectRunning || _disconnectAllRunning)
+            return;
+
+        var targets = GetSelectedAccounts();
+        if (targets.Count == 0)
+        {
+            SetStatus(Localizer.Instance.Format("TextSelectOneMoreAccounts"), "warn");
+            return;
+        }
+
+        if (targets.FirstOrDefault(account => account.IsConnecting) is { } connecting)
+        {
+            AddLog(Localizer.Instance.Format("TextDisconnectAccountThenRemove", connecting.Name), "warn");
+            return;
+        }
+
+        var confirmed = await Dialogs.ConfirmAsync(this,
+            Localizer.Instance.Format("RemoveAccount"),
+            Localizer.Instance.Format("TextDeleteSelectedAccountsPrompt", targets.Count),
+            Localizer.Instance["DialogRemove"], Localizer.Instance["DialogCancel"]);
+        if (!confirmed)
+            return;
+
+        foreach (var account in targets)
+        {
+            if (_bridge is { IsRunning: true })
+                TrySendToBackend(account, new { action = "remove", account = account.CapturePath });
+            CloseWindowsForAccount(account);
+            account.PropertyChanged -= AccountSelectionChanged;
+            ResetAccountState(account);
+            _accounts.Remove(account);
+        }
+
+        try
+        {
+            PersistAccounts();
+        }
+        catch (Exception ex)
+        {
+            AddLog(Localizer.Instance.Format("TextAccountRemovedAccountListNotSaved", ex.Message), "error");
+        }
+
+        RefreshUi();
+        AddLog(Localizer.Instance.Format("TextDeletedSelectedAccounts", targets.Count), "success");
+    }
+
     private async void JoinSelectedMenu_Click(object? sender, RoutedEventArgs e)
     {
         if (_guildActionRunning || _bulkConnectRunning || _disconnectAllRunning ||

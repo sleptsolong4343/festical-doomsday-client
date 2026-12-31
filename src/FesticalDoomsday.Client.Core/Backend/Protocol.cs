@@ -46,8 +46,11 @@ public sealed class PbField
     public string Text() => Data.Length == 0 ? string.Empty : Encoding.UTF8.GetString(Data);
 }
 
-/// <summary>One Radar Station quest (<c>RadarData</c>). Status follows RadarStatus: 1 Accept, 2 Complete, 3 Destroy.</summary>
-public sealed record RadarQuest(ulong RadarId, ulong ConfigId, uint Status)
+/// <summary>
+/// One Radar Station quest (<c>RadarData</c>). Status follows RadarStatus: 0 available, 1 Accept, 2 Complete, 3 Destroy.
+/// TargetId (<c>Param</c>) is the march target and Position the radar point; both appear once the quest is accepted.
+/// </summary>
+public sealed record RadarQuest(ulong RadarId, ulong ConfigId, uint Status, ulong TargetId = 0, (long X, long Y)? Position = null)
 {
     public bool IsAccepted => Status == 1;
 
@@ -1121,6 +1124,8 @@ public static class Protocol
     public const ushort RadarAllInfoNotice = 0x2BF9;
     public const ushort RadarInfoNotice = 0x2BFB;
     public const ushort DelRadarNotice = 0x2BFC;
+    public const ushort RadarAcceptRequest = 0x2BFD;
+    public const ushort RadarAcceptReply = 0x2BFE;
     public const ushort RadarRewardRequest = 0x2BFF;
     public const ushort RadarRewardReply = 0x2C00;
     public const ushort TaskBranchTaskUpdateNotice = 0x2938;
@@ -1997,6 +2002,10 @@ public static class Protocol
     public static byte[] BuildRadarRewardRequest(ulong radarId) =>
         Pack(RadarRewardRequest, FVarint(LayoutField("MsgCL2GSRadarRewardRequest", "RadarId", 1), radarId));
 
+    /// <summary>Accepts an available Radar Station quest.</summary>
+    public static byte[] BuildRadarAcceptRequest(ulong radarId) =>
+        Pack(RadarAcceptRequest, FVarint(LayoutField("MsgCL2GSRadarAcceptRequest", "RadarId", 1), radarId));
+
     public static byte[] BuildTaskBranchTaskAwardRequest(uint taskId)
     {
         if (taskId == 0)
@@ -2513,14 +2522,27 @@ public static class Protocol
     public static ulong ParseUpgradeReplyCode(byte[] body) =>
         GetVarint(Parse(body), 1);
 
-    /// <summary>Decodes <c>RadarData</c> (fields 1 RadarId, 2 RadarConfigId, 3 Status).</summary>
+    /// <summary>
+    /// Decodes <c>RadarData</c> (fields 1 RadarId, 2 RadarConfigId, 3 Status, 4 Param, 6 Position).
+    /// Param and Position are absent until the quest is accepted.
+    /// </summary>
     public static RadarQuest ParseRadarData(byte[] body)
     {
         var fields = Parse(body);
+        (long X, long Y)? position = null;
+        if (GetBytes(fields, LayoutField("RadarData", "Position", 6)) is { } positionBytes)
+        {
+            var coordinates = Parse(positionBytes);
+            position = (unchecked((long)GetVarint(coordinates, LayoutField("vector2d", "X", 1))),
+                        unchecked((long)GetVarint(coordinates, LayoutField("vector2d", "Y", 2))));
+        }
+
         return new RadarQuest(
             GetVarint(fields, LayoutField("RadarData", "RadarId", 1)),
             GetVarint(fields, LayoutField("RadarData", "RadarConfigId", 2)),
-            (uint)GetVarint(fields, LayoutField("RadarData", "Status", 3)));
+            (uint)GetVarint(fields, LayoutField("RadarData", "Status", 3)),
+            GetVarint(fields, LayoutField("RadarData", "Param", 4)),
+            position);
     }
 
     /// <summary>Every quest in <c>MsgGS2CLRadarAllInfoNotice</c>, from its repeated Radars field.</summary>
@@ -2552,6 +2574,14 @@ public static class Protocol
         var fields = Parse(body);
         return (GetVarint(fields, LayoutField("MsgGS2CLRadarRewardReply", "RadarId", 1)),
                 GetVarint(fields, LayoutField("MsgGS2CLRadarRewardReply", "ErrorCode", 99)));
+    }
+
+    /// <summary>RadarId and error code (0 on success) of <c>MsgGS2CLRadarAcceptReply</c>.</summary>
+    public static (ulong RadarId, ulong ErrorCode) ParseRadarAcceptReply(byte[] body)
+    {
+        var fields = Parse(body);
+        return (GetVarint(fields, LayoutField("MsgGS2CLRadarAcceptReply", "RadarId", 1)),
+                GetVarint(fields, LayoutField("MsgGS2CLRadarAcceptReply", "ErrorCode", 99)));
     }
 
     /// <summary>
@@ -4048,6 +4078,12 @@ public static class Protocol
         LayoutEnumUInt("Protomsg.MarchCommandTarget", "KMarchCommandTargetCollect", 5);
 
     /// <summary>
+    /// <c>MarchCommandTarget</c> value of a Radar Station point, as sent in the captured create-march
+    /// request. The layout registry has no name for it.
+    /// </summary>
+    public const ulong RadarMarchTargetType = 2;
+
+    /// <summary>
     /// Build the game's create-march request used by successful gathering
     /// captures. Unlike <see cref="MoveToCollect"/>, it carries the selected
     /// hero and troop formation and does not contain a march-index field.
@@ -4055,10 +4091,32 @@ public static class Protocol
     public static byte[] BuildCreateMarchRequest(long x, long y, ulong nodeId, ulong regionId,
         ulong hero1, ulong hero1Level, bool hero1Awakened, ulong hero2, ulong hero2Level,
         bool hero2Awakened, IReadOnlyList<(uint TroopId, ulong Count)> troops, uint specialVehicleId = 0,
-        ulong hero1SkinId = 0, ulong hero1Power = 0, ulong hero2SkinId = 0, ulong hero2Power = 0)
+        ulong hero1SkinId = 0, ulong hero1Power = 0, ulong hero2SkinId = 0, ulong hero2Power = 0) =>
+        BuildMarchCreateRequest(x, y, nodeId, regionId, hero1, hero1Level, hero1Awakened, hero2, hero2Level,
+            hero2Awakened, troops, specialVehicleId, hero1SkinId, hero1Power, hero2SkinId, hero2Power,
+            MarchTargetCollect, includeQuarter: true);
+
+    /// <summary>
+    /// Build the create-march request that sends a formation to a Radar Station point. It shares the
+    /// gathering layout but uses <see cref="RadarMarchTargetType"/>, has no IsQuarter flag and no
+    /// special vehicle; <paramref name="targetId"/> is the quest's Param.
+    /// </summary>
+    public static byte[] BuildRadarMarchRequest(long x, long y, ulong targetId, ulong regionId,
+        ulong hero1, ulong hero1Level, bool hero1Awakened, ulong hero2, ulong hero2Level,
+        bool hero2Awakened, IReadOnlyList<(uint TroopId, ulong Count)> troops,
+        ulong hero1SkinId = 0, ulong hero1Power = 0, ulong hero2SkinId = 0, ulong hero2Power = 0) =>
+        BuildMarchCreateRequest(x, y, targetId, regionId, hero1, hero1Level, hero1Awakened, hero2, hero2Level,
+            hero2Awakened, troops, 0, hero1SkinId, hero1Power, hero2SkinId, hero2Power,
+            RadarMarchTargetType, includeQuarter: false);
+
+    private static byte[] BuildMarchCreateRequest(long x, long y, ulong targetId, ulong regionId,
+        ulong hero1, ulong hero1Level, bool hero1Awakened, ulong hero2, ulong hero2Level,
+        bool hero2Awakened, IReadOnlyList<(uint TroopId, ulong Count)> troops, uint specialVehicleId,
+        ulong hero1SkinId, ulong hero1Power, ulong hero2SkinId, ulong hero2Power,
+        ulong targetType, bool includeQuarter)
     {
-        if (nodeId == 0)
-            throw new ArgumentException("Target entity id must not be zero.", nameof(nodeId));
+        if (targetId == 0)
+            throw new ArgumentException("Target entity id must not be zero.", nameof(targetId));
         if (regionId == 0)
             throw new ArgumentException("Region id must not be zero.", nameof(regionId));
         if (hero1 == 0)
@@ -4111,13 +4169,17 @@ public static class Protocol
         if (hero2 != 0 && hero2Power != 0)
             army.AddRange(FVarint(LayoutField("ArmyData", "Hero2InitBattlePower", 26), hero2Power));
 
-        var command = Concat(
+        var commandParts = new List<byte[]>
+        {
             FMsg(LayoutField("MarchCommand", "Position", 2),
                 FVarint(LayoutField("vector2d", "X", 1), (ulong)x),
                 FVarint(LayoutField("vector2d", "Y", 2), (ulong)y)),
-            FVarint(LayoutField("MarchCommand", "TargetType", 3), MarchTargetCollect),
-            FVarint(LayoutField("MarchCommand", "TargetId", 4), nodeId),
-            FVarint(LayoutField("MarchCommand", "IsQuarter", 5), 1));
+            FVarint(LayoutField("MarchCommand", "TargetType", 3), targetType),
+            FVarint(LayoutField("MarchCommand", "TargetId", 4), targetId)
+        };
+        if (includeQuarter)
+            commandParts.Add(FVarint(LayoutField("MarchCommand", "IsQuarter", 5), 1));
+        var command = Concat(commandParts.ToArray());
         var parts = new List<byte[]>
         {
             FMsg(LayoutField("MsgCL2GSCreateMarchRequest", "Command", 1), command),

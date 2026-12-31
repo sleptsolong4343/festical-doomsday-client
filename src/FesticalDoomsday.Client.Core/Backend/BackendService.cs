@@ -1777,6 +1777,8 @@ public sealed class BackendService : IDisposable
         private const int RuinPlacementErrorCode = 5213;
         // The building already stands on the map as a ruin; repair it instead of trying other tiles.
         private const int RuinExistsErrorCode = 5203;
+        // The server refuses this building type outright; neighbouring tiles would be refused as well.
+        private const int CityPlacementBlockedErrorCode = 5201;
 
         private sealed record PendingCityUpgrade(
             uint Type,
@@ -1838,6 +1840,28 @@ public sealed class BackendService : IDisposable
         private const long RadarCycleSeconds = 12 * 60 * 60;
         private const double RadarRewardTimeoutSeconds = 20;
         private const double RadarRotationCheckSeconds = 600;
+        // Radar accept/march state (guarded by _growUpLock): one accept and one march in flight at a time.
+        // A radar army holds its heroes and troops until its quest leaves the Accept status; a rejected
+        // accept or march is retried only after its backoff. _radarWorkRequested runs the radar work on the
+        // next pass after an accept or once the accepted quest's target arrives.
+        private (ulong RadarId, double SentAt)? _radarAcceptPending;
+        private double _radarAcceptBackoffUntil;
+        private readonly Dictionary<ulong, double> _radarMarchBackoffUntil = new();
+        private readonly Dictionary<ulong, double> _radarRewardBackoffUntil = new();
+        private int _radarAcceptsOk;
+        private int _radarMarchesSent;
+        private int _radarRewardsOk;
+        private readonly Dictionary<ulong, RadarArmy> _radarArmies = new();
+        private bool _radarMarchInFlight;
+        private bool _radarWorkRequested;
+        private ulong? _radarAwaitingTarget;
+        private const double RadarAcceptTimeoutSeconds = 20;
+        private const double RadarAcceptBackoffSeconds = 600;
+        private const double RadarMarchBackoffSeconds = 60;
+        private const double RadarRewardBackoffSeconds = 60;
+        private const double RadarManualPassSeconds = 60;
+        private const int RadarManualPollMilliseconds = 500;
+        private sealed record RadarArmy(ulong Hero1, ulong Hero2, IReadOnlyList<(uint TroopId, ulong Count)> Troops);
         // hero id -> star (rank) at which the server reported the level cap; cleared on rank-up or session reset.
         private readonly Dictionary<ulong, ulong> _growUpHeroLevelCapped = new();
         private readonly Dictionary<uint, int> _manualHeroExpUsesPending = new();
@@ -2146,6 +2170,10 @@ public sealed class BackendService : IDisposable
             public int MallClaimed { get; set; }
             public int AllianceFortClaims { get; set; }
             public int MailClaimed { get; set; }
+            public int RadarQuestsFound { get; set; }
+            public int RadarAccepted { get; set; }
+            public int RadarMarches { get; set; }
+            public int RadarRewards { get; set; }
             public List<ResourceGrant> AllianceFortResources { get; } = [];
             public int Errors { get; set; }
             public string? Error { get; set; }
@@ -5369,16 +5397,40 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
+            var nowUnix = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            PendingCityUpgrade? pending;
+            lock (_growUpLock)
+                pending = _growUpSent;
+
             var builderFreed = false;
+            CityBuildWorkInfo? finishedPendingWork = null;
             lock (_cityGrowthLock)
             {
                 var previous = _citySnapshot;
-                // A construction that left the queue means its builder is free again.
-                builderFreed = previous?.Works.Any(old => old.BuildingId != 0 &&
-                    queue.Works.All(item => item.BuildingId != old.BuildingId)) ?? false;
+                // A builder is free once its work leaves the queue or its EndTime has passed.
+                // Alliance help shortens EndTime, so a work can finish before its old estimate.
+                var freedWorks = previous?.Works
+                    .Where(old => old.BuildingId != 0 && (old.EndTime == 0 || old.EndTime > nowUnix))
+                    .Where(old => queue.Works.All(item => item.BuildingId != old.BuildingId ||
+                        (item.EndTime != 0 && item.EndTime <= nowUnix)))
+                    .ToArray() ?? Array.Empty<CityBuildWorkInfo>();
+                builderFreed = freedWorks.Length > 0;
+                if (pending is { } sent)
+                    finishedPendingWork = freedWorks.FirstOrDefault(work => work.BuildingId == sent.BuildingInstanceId);
+
+                var buildings = previous?.Buildings ?? Array.Empty<CityBuildingInfo>();
+                if (finishedPendingWork is not null && pending is { } done)
+                {
+                    buildings = buildings
+                        .Select(existing => existing.Id == done.BuildingInstanceId && existing.Level < done.Level
+                            ? existing with { Level = done.Level }
+                            : existing)
+                        .ToArray();
+                }
+
                 _citySnapshot = new CityInfoSnapshot
                 {
-                    Buildings = previous?.Buildings ?? Array.Empty<CityBuildingInfo>(),
+                    Buildings = buildings,
                     UnbuiltBuildings = previous?.UnbuiltBuildings ?? Array.Empty<CityBuildingInfo>(),
                     Works = queue.Works,
                     QueueSlots = queue.QueueSlots,
@@ -5391,10 +5443,48 @@ public sealed class BackendService : IDisposable
                 _growUpSnapshotVersion++;
             }
 
+            if (finishedPendingWork is not null && pending is { } finished)
+                CompleteFinishedGrowUpLocally(finished, finishedPendingWork);
+
             if (builderFreed)
                 WakeGrowUpCityWait();
             RecordPendingGrowUpServerCost(queue);
             EmitCityQueueState();
+        }
+
+        /// <summary>
+        /// Applies an upgrade whose builder was freed early (for example by alliance help), so the
+        /// planner moves on at once instead of waiting for the old finish estimate.
+        /// </summary>
+        private void CompleteFinishedGrowUpLocally(PendingCityUpgrade upgrade, CityBuildWorkInfo work)
+        {
+            lock (_growUpLock)
+            {
+                if (_growUpSent != upgrade)
+                    return;
+                _growUpSent = null;
+                _growUpRejectedBuildingTypes.Clear();
+            }
+
+            _stats.NoteUpgrade(upgrade.Type, upgrade.FromLevel, upgrade.Level,
+                GrowUpBuildingName(upgrade.Type), DateTime.UtcNow);
+            if (upgrade.FromLevel > 0)
+            {
+                var atUtc = work.StartTime > 0 && work.StartTime <= long.MaxValue
+                    ? DateTimeOffset.FromUnixTimeSeconds((long)work.StartTime).UtcDateTime
+                    : DateTime.UtcNow;
+                RecordCityUpgradeHistory(
+                    upgrade.BuildingInstanceId,
+                    upgrade.Type,
+                    upgrade.FromLevel,
+                    upgrade.Level,
+                    GrowUpBuildingName(upgrade.Type),
+                    upgrade.Rule,
+                    atUtc,
+                    work.Resources);
+            }
+
+            Log($"{GrowUpBuildingName(upgrade.Type)} level {upgrade.Level} finished early; its builder is free.");
         }
 
         private void RecordPendingGrowUpServerCost(CityBuildQueueSnapshot queue)
@@ -8631,6 +8721,22 @@ public sealed class BackendService : IDisposable
                 return;
             }
 
+            if (reply.ErrorCode == CityPlacementBlockedErrorCode)
+            {
+                lock (_growUpLock)
+                {
+                    if (_growUpSentCreate is { } sentBlocked && sentBlocked.Type == reply.BuildingType)
+                        _growUpSentCreate = null;
+                    _growUpRejectedBuildingTypes.Add(reply.BuildingType);
+                    _growUpRejectedUntil[reply.BuildingType] = Monotonic.Now + 10 * 60;
+                }
+
+                Log($"The server refused the placement of {name} (error {reply.ErrorCode}); neighbouring tiles are not tried. " +
+                    "The building is skipped for ten minutes while other upgrades continue.", "warn");
+                ScheduleGrowUp(2);
+                return;
+            }
+
             int failures;
             lock (_growUpLock)
             {
@@ -8688,7 +8794,9 @@ public sealed class BackendService : IDisposable
                         .FirstOrDefault(candidate => candidate.Rule.BuildingType == buildingType);
             }
 
-            if (ruin is { } found && game is not null)
+            // A type that already stands in the city (level above 0) has nothing to repair; the request would fail with 5228.
+            bool alreadyBuilt = snapshot?.Buildings.Any(building => building.Type == buildingType && building.Level > 0) ?? false;
+            if (ruin is { } found && game is not null && !alreadyBuilt)
             {
                 try
                 {
@@ -10165,9 +10273,11 @@ public sealed class BackendService : IDisposable
 
         /// <summary>
         /// Collects finished Radar Station quests once per 12-hour UTC cycle (00:00 and 12:00 UTC) and every
-        /// ten minutes during the rotation window. Only rewards are sent; marches to radar points are not automated.
+        /// ten minutes during the rotation window. When no reward is pending, it also accepts an available radar
+        /// quest and sends a free march to its point (see RunRadarArmyWork). A manual pass (gift collect button)
+        /// passes manual: true to ignore the 12-hour cycle and the rotation window.
         /// </summary>
-        private void GrowUpRadarTick(GameClient game)
+        private void GrowUpRadarTick(GameClient game, bool manual = false)
         {
             var city = _citySnapshot;
             if (city is null || !city.Buildings.Any(building => building.Type == RadarStationBuildingType))
@@ -10180,9 +10290,9 @@ public sealed class BackendService : IDisposable
             var waiting = false;
             var collecting = false;
             var cycleDue = false;
-            var inProgress = 0;
             lock (_growUpLock)
             {
+                ReleaseFinishedRadarArmiesLocked();
                 if (_radarRewardPending is { } pending)
                 {
                     if (now - pending.SentAt < RadarRewardTimeoutSeconds)
@@ -10196,17 +10306,25 @@ public sealed class BackendService : IDisposable
 
                 cycleDue = _radarCycleCollected != cycle;
                 var rotationDue = _growUpRotationWindow && now >= _radarRotationCheckAt;
-                collecting = !waiting && (cycleDue || rotationDue);
+                // A radar accept or a newly targeted quest is followed up only while the rotation window is open.
+                var followUpDue = _radarWorkRequested && _growUpRotationWindow;
+                collecting = !waiting && (manual || cycleDue || rotationDue || followUpDue);
                 if (collecting)
                 {
                     if (rotationDue)
                         _radarRotationCheckAt = now + RadarRotationCheckSeconds;
-                    next = _radarQuests.Values.Where(quest => quest.IsComplete)
+                    var anyComplete = _radarQuests.Values.Any(quest => quest.IsComplete);
+                    next = _radarQuests.Values
+                        .Where(quest => quest.IsComplete && now >= _radarRewardBackoffUntil.GetValueOrDefault(quest.RadarId))
                         .OrderBy(quest => quest.RadarId)
                         .FirstOrDefault();
-                    inProgress = _radarQuests.Values.Count(quest => quest.IsAccepted);
-                    if (next is null && cycleDue)
-                        _radarCycleCollected = cycle;
+                    if (next is null)
+                    {
+                        _radarWorkRequested = false;
+                        // A refused reward keeps the cycle open, so it is retried once its backoff has passed.
+                        if (cycleDue && !anyComplete)
+                            _radarCycleCollected = cycle;
+                    }
                     if (next is not null)
                         _radarRewardPending = (next.RadarId, now);
                 }
@@ -10218,8 +10336,7 @@ public sealed class BackendService : IDisposable
                 return;
             if (next is null)
             {
-                if (inProgress > 0)
-                    Log($"Radar: {inProgress} quest(s) in progress; marches to radar points are not automated.", "info");
+                RunRadarArmyWork(game);
                 return;
             }
 
@@ -10240,6 +10357,361 @@ public sealed class BackendService : IDisposable
             }
 
             Log($"Collecting the reward of radar quest #{next.RadarId}…", "info");
+        }
+
+        // Manual "Сбор наград" pass: runs the radar cycle now, ignoring the 12-hour UTC cycle and the rotation
+        // window, and waits (bounded) for the replies it triggers.
+        private void RunRadarManualPass(GameClient game, GiftCollectOutcome outcome)
+        {
+            if (_citySnapshot?.Buildings.Any(building => building.Type == RadarStationBuildingType) != true)
+            {
+                Log("Radar: no Radar Station built, nothing to collect.", "info");
+                return;
+            }
+
+            int found;
+            int available;
+            int ready;
+            int acceptsBefore;
+            int marchesBefore;
+            int rewardsBefore;
+            lock (_growUpLock)
+            {
+                found = _radarQuests.Count;
+                available = _radarQuests.Values.Count(quest => quest.Status == 0);
+                ready = _radarQuests.Values.Count(quest => quest.IsComplete);
+                acceptsBefore = _radarAcceptsOk;
+                marchesBefore = _radarMarchesSent;
+                rewardsBefore = _radarRewardsOk;
+            }
+
+            outcome.RadarQuestsFound = found;
+            Log($"Radar: found {found} quest(s), {available} available, {ready} ready to collect.", "info");
+
+            var deadline = Monotonic.Now + RadarManualPassSeconds;
+            do
+            {
+                GrowUpRadarTick(game, manual: true);
+                Thread.Sleep(RadarManualPollMilliseconds);
+            }
+            while (!_shutdown && !_giftCollectCancelRequested && _game is not null &&
+                   Monotonic.Now < deadline && RadarManualWorkLeft());
+
+            lock (_growUpLock)
+            {
+                outcome.RadarAccepted = _radarAcceptsOk - acceptsBefore;
+                outcome.RadarMarches = _radarMarchesSent - marchesBefore;
+                outcome.RadarRewards = _radarRewardsOk - rewardsBefore;
+            }
+
+            Log($"Radar: accepted {outcome.RadarAccepted} quest(s), sent {outcome.RadarMarches} march(es) to radar points, " +
+                $"collected {outcome.RadarRewards} reward(s).", "info");
+            if (!_shutdown && !_giftCollectCancelRequested && RadarManualWorkLeft())
+                Log("Radar: the time limit was reached; the remaining radar steps wait for the next pass.", "warn");
+        }
+
+        // True while a radar reply is awaited or a radar request could be sent right now (manual pass only).
+        private bool RadarManualWorkLeft()
+        {
+            var now = Monotonic.Now;
+            lock (_growUpLock)
+            {
+                if (_radarRewardPending is not null || _radarAcceptPending is not null || _radarMarchInFlight)
+                    return true;
+                if (_radarAwaitingTarget is { } awaited && _radarQuests.TryGetValue(awaited, out var awaitedQuest) &&
+                    awaitedQuest.IsAccepted && (awaitedQuest.TargetId == 0 || awaitedQuest.Position is null))
+                    return true;
+                if (_radarQuests.Values.Any(quest => quest.IsComplete &&
+                                                     now >= _radarRewardBackoffUntil.GetValueOrDefault(quest.RadarId)))
+                    return true;
+                if (now >= _radarAcceptBackoffUntil && !_radarQuests.Values.Any(quest => quest.IsAccepted) &&
+                    _radarQuests.Values.Any(quest => quest.Status == 0))
+                    return true;
+                return _radarQuests.Values.Any(quest => quest.IsAccepted && quest.TargetId != 0 && quest.Position is not null &&
+                                                        !_radarArmies.ContainsKey(quest.RadarId) &&
+                                                        now >= _radarMarchBackoffUntil.GetValueOrDefault(quest.RadarId));
+            }
+        }
+
+        // Caller must hold _growUpLock. A radar army stays reserved only while its quest is still accepted.
+        private void ReleaseFinishedRadarArmiesLocked()
+        {
+            foreach (var radarId in _radarArmies.Keys.ToArray())
+            {
+                if (!_radarQuests.TryGetValue(radarId, out var quest) || !quest.IsAccepted)
+                    _radarArmies.Remove(radarId);
+            }
+        }
+
+        // Accepts one available radar quest at a time, then starts a march for an accepted quest that already has
+        // its point. Called only inside a collection window with no reward pending; takes no lock on entry.
+        private void RunRadarArmyWork(GameClient game)
+        {
+            var now = Monotonic.Now;
+            ulong? acceptId = null;
+            var acceptTimedOut = false;
+            lock (_growUpLock)
+            {
+                if (_radarAcceptPending is { } pendingAccept)
+                {
+                    if (now - pendingAccept.SentAt < RadarAcceptTimeoutSeconds)
+                        return;
+                    _radarAcceptPending = null;
+                    _radarAcceptBackoffUntil = now + RadarAcceptBackoffSeconds;
+                    acceptTimedOut = true;
+                }
+
+                if (now >= _radarAcceptBackoffUntil && !_radarQuests.Values.Any(quest => quest.IsAccepted))
+                {
+                    acceptId = _radarQuests.Values
+                        .Where(quest => quest.Status == 0)
+                        .OrderBy(quest => quest.RadarId)
+                        .FirstOrDefault()?.RadarId;
+                    if (acceptId is { } candidate)
+                        _radarAcceptPending = (candidate, now);
+                }
+            }
+
+            if (acceptTimedOut)
+                Log($"No reply to the accept of a radar quest; retrying after {RadarAcceptBackoffSeconds:0} s.", "warn");
+            if (acceptId is { } radarId)
+            {
+                try
+                {
+                    game.Send(Protocol.BuildRadarAcceptRequest(radarId));
+                    Log($"Accepting radar quest #{radarId}…", "info");
+                }
+                catch (Exception exception) when (exception is IOException or ObjectDisposedException
+                                                   or SocketException or InvalidOperationException)
+                {
+                    lock (_growUpLock)
+                    {
+                        if (_radarAcceptPending is { } sent && sent.RadarId == radarId)
+                            _radarAcceptPending = null;
+                    }
+
+                    return;
+                }
+            }
+
+            RadarQuest? marchQuest = null;
+            lock (_growUpLock)
+            {
+                if (!_radarMarchInFlight)
+                {
+                    marchQuest = _radarQuests.Values
+                        .Where(quest => quest.IsAccepted && quest.TargetId != 0 && quest.Position is not null &&
+                                        !_radarArmies.ContainsKey(quest.RadarId) &&
+                                        now >= _radarMarchBackoffUntil.GetValueOrDefault(quest.RadarId))
+                        .OrderBy(quest => quest.RadarId)
+                        .FirstOrDefault();
+                    if (marchQuest is not null)
+                        _radarMarchInFlight = true;
+                }
+            }
+
+            if (marchQuest is not { } marchRadar)
+                return;
+            // The march waits up to 30 s for its reply, so it runs off the grow-up loop.
+            var worker = new Thread(() => RunRadarMarch(game, marchRadar))
+            {
+                IsBackground = true,
+                Name = $"radar-march-{marchRadar.RadarId}"
+            };
+            try
+            {
+                worker.Start();
+            }
+            catch
+            {
+                lock (_growUpLock)
+                    _radarMarchInFlight = false;
+                throw;
+            }
+        }
+
+        private void RunRadarMarch(GameClient game, RadarQuest quest)
+        {
+            try
+            {
+                DispatchRadarMarch(game, quest);
+            }
+            finally
+            {
+                lock (_growUpLock)
+                    _radarMarchInFlight = false;
+            }
+        }
+
+        // Sends one free march to an accepted radar point. Holds _farmDispatchLock for the whole send/reply exchange,
+        // so it shares the create-march reply gate with the farm without consuming a farm reply.
+        private void DispatchRadarMarch(GameClient game, RadarQuest quest)
+        {
+            if (quest.Position is not { } position)
+                return;
+
+            ulong regionId;
+            uint castleLevel;
+            lock (_farmLock)
+            {
+                regionId = _farmRegionId;
+                castleLevel = _farmPlan?.CastleLevel ?? 0;
+            }
+            if (regionId == 0)
+            {
+                DeferRadarMarch(quest.RadarId, "the region is not known yet");
+                return;
+            }
+            lock (_cityGrowthLock)
+            {
+                var currentCastleLevel = _citySnapshot?.Buildings
+                    .Where(building => building.Type == CityGrowthPlanner.CastleBuildingType)
+                    .Select(building => building.Level)
+                    .DefaultIfEmpty(0u)
+                    .Max() ?? 0;
+                if (currentCastleLevel > 0)
+                    castleLevel = currentCastleLevel;
+            }
+
+            HeroRecord[] heroes;
+            TroopRecord[] troopsRoster;
+            lock (_bountyLock)
+            {
+                heroes = _heroes.ToArray();
+                troopsRoster = _troops.ToArray();
+            }
+
+            lock (_farmDispatchLock)
+            {
+                FarmArmyReservations reservations;
+                lock (_farmLock)
+                    reservations = CollectFarmArmyReservations(-1);
+
+                var composition = AutoFarmCompositionPlanner.Select(
+                    heroes,
+                    troopsRoster,
+                    reservations.UnavailableHeroes,
+                    reservations.ReservedTroops,
+                    FarmCatalog.MarchCapacity(castleLevel),
+                    ulong.MaxValue,
+                    targetPercent: 100,
+                    maxHeroes: 2,
+                    reserveGatherersForOtherMarchLeaders: false);
+                if (composition is null)
+                {
+                    DeferRadarMarch(quest.RadarId, "no free hero or load-capable troop stack");
+                    return;
+                }
+
+                var hero1 = heroes.FirstOrDefault(hero => hero.Id == composition.HeroId);
+                HeroRecord? hero2 = null;
+                if (composition.Hero2Id != 0)
+                    hero2 = heroes.FirstOrDefault(hero => hero.Id == composition.Hero2Id);
+                var troops = composition.Troops
+                    .Select(stack => (stack.TroopId, stack.Count))
+                    .ToArray();
+                if (hero1 is null || (composition.Hero2Id != 0 && hero2 is null) || troops.Length == 0)
+                {
+                    DeferRadarMarch(quest.RadarId, "the planned hero or troop stack is not in the roster");
+                    return;
+                }
+
+                var request = Protocol.BuildRadarMarchRequest(
+                    position.X,
+                    position.Y,
+                    quest.TargetId,
+                    regionId,
+                    hero1.Id,
+                    hero1.Level,
+                    hero1.Awakened,
+                    hero2?.Id ?? 0,
+                    hero2?.Level ?? 0,
+                    hero2?.Awakened ?? false,
+                    troops);
+
+                _farmReplyGate.DiscardStale();
+                Log($"Radar #{quest.RadarId}: sending CreateMarch (0x278E) to radar point ({position.X},{position.Y}); " +
+                    $"hero1 {hero1.Id} (level {hero1.Level}), hero2 {hero2?.Id ?? 0}, " +
+                    $"troops {string.Join(", ", troops.Select(stack => $"{stack.TroopId} x{stack.Count}"))}.", "info");
+                try
+                {
+                    game.Send(request);
+                }
+                catch (Exception exception) when (exception is IOException or ObjectDisposedException
+                                                   or SocketException or InvalidOperationException)
+                {
+                    DeferRadarMarch(quest.RadarId, "the connection dropped before the march was sent");
+                    return;
+                }
+
+                var reply = _farmReplyGate.AwaitNext(TimeSpan.FromSeconds(30));
+                if (reply is null)
+                {
+                    // A late reply to this request is discarded ahead of the next dispatch's genuine one.
+                    _farmReplyGate.ExpectStale();
+                    DeferRadarMarch(quest.RadarId, "the server did not answer within 30 s");
+                    return;
+                }
+                if (!reply.Success)
+                {
+                    DeferRadarMarch(quest.RadarId, $"server error {reply.ErrorCode}");
+                    return;
+                }
+
+                lock (_growUpLock)
+                {
+                    _radarArmies[quest.RadarId] = new RadarArmy(hero1.Id, hero2?.Id ?? 0, troops);
+                    _radarMarchesSent++;
+                }
+                Log($"Radar #{quest.RadarId}: march to ({position.X},{position.Y}) accepted by the server.", "info");
+            }
+        }
+
+        private void DeferRadarMarch(ulong radarId, string reason)
+        {
+            lock (_growUpLock)
+                _radarMarchBackoffUntil[radarId] = Monotonic.Now + RadarMarchBackoffSeconds;
+            Log($"Radar #{radarId}: march deferred ({reason}); retried after {RadarMarchBackoffSeconds:0} s.", "warn");
+        }
+
+        private void HandleRadarAcceptReply(byte[] body)
+        {
+            (ulong RadarId, ulong ErrorCode) reply;
+            try
+            {
+                reply = Protocol.ParseRadarAcceptReply(body);
+            }
+            catch (ProtocolError exception)
+            {
+                Log($"Could not decode the radar accept reply: {exception.Message}", "warn");
+                return;
+            }
+
+            ulong acceptedId;
+            lock (_growUpLock)
+            {
+                if (_radarAcceptPending is not { } inFlight || (reply.RadarId != 0 && reply.RadarId != inFlight.RadarId))
+                    return;
+                _radarAcceptPending = null;
+                acceptedId = inFlight.RadarId;
+                if (reply.ErrorCode == 0)
+                {
+                    if (_radarQuests.TryGetValue(acceptedId, out var quest) && quest.Status == 0)
+                        _radarQuests[acceptedId] = quest with { Status = 1 };
+                    _radarAcceptsOk++;
+                    _radarAwaitingTarget = acceptedId;
+                    _radarWorkRequested = true;
+                }
+                else
+                {
+                    _radarAcceptBackoffUntil = Monotonic.Now + RadarAcceptBackoffSeconds;
+                }
+            }
+
+            if (reply.ErrorCode == 0)
+                Log($"Radar quest #{acceptedId} accepted; its march starts once the point is assigned.", "info");
+            else
+                Log($"Radar quest #{acceptedId} was not accepted (error {reply.ErrorCode}); retrying after {RadarAcceptBackoffSeconds:0} s.", "warn");
         }
 
         private void HandleRadarAllInfoNotice(byte[] body)
@@ -10279,7 +10751,14 @@ public sealed class BackendService : IDisposable
             if (quest is null)
                 return;
             lock (_growUpLock)
+            {
                 _radarQuests[quest.RadarId] = quest;
+                if (_radarAwaitingTarget == quest.RadarId && quest.IsAccepted && quest.TargetId != 0 && quest.Position is not null)
+                {
+                    _radarAwaitingTarget = null;
+                    _radarWorkRequested = true;
+                }
+            }
         }
 
         private void HandleDelRadarNotice(byte[] body)
@@ -10320,7 +10799,14 @@ public sealed class BackendService : IDisposable
                 pending = inFlight;
                 _radarRewardPending = null;
                 if (reply.ErrorCode == 0)
+                {
                     _radarQuests.Remove(inFlight.RadarId);
+                    _radarRewardsOk++;
+                }
+                else
+                {
+                    _radarRewardBackoffUntil[inFlight.RadarId] = Monotonic.Now + RadarRewardBackoffSeconds;
+                }
             }
 
             var radarId = pending.Value.RadarId;
@@ -12047,6 +12533,8 @@ public sealed class BackendService : IDisposable
                     CollectMallRewards(game, outcome);
                 if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
                     CollectMailRewards(game, outcome);
+                if (!_shutdown && _game is not null && !_giftCollectCancelRequested)
+                    RunRadarManualPass(game, outcome);
             }
             catch (Exception exception) when (exception is IOException or SocketException
                                               or ObjectDisposedException or InvalidOperationException)
@@ -12093,6 +12581,10 @@ public sealed class BackendService : IDisposable
                 ["mail_claimed"] = outcome.MailClaimed,
                 ["alliance_fort_claims"] = outcome.AllianceFortClaims,
                 ["alliance_fort_resources"] = fortResources,
+                ["radar_quests_found"] = outcome.RadarQuestsFound,
+                ["radar_accepted"] = outcome.RadarAccepted,
+                ["radar_marches"] = outcome.RadarMarches,
+                ["radar_rewards"] = outcome.RadarRewards,
                 ["errors"] = outcome.Errors
             });
 
@@ -13893,73 +14385,18 @@ public sealed class BackendService : IDisposable
             HeroRecord? hero2 = null;
             ulong ownedVehicles = 0;
             var automaticSecondHeroRequired = false;
-            FarmTargetMachine[] activeTargets;
-            AutoFarmSlotPayload[] activeSlots;
-            HashSet<ulong> unavailableHeroes;
-            Dictionary<uint, ulong> reservedTroops;
+            FarmArmyReservations reservations;
             bool singleHeroFallback;
-            bool otherSlotsAwaitingLeader;
             lock (_farmLock)
             {
-                activeTargets = _farmTargets.Targets
-                    .Where(active => active.Slot.Index != slot.Index)
-                    .ToArray();
-                var activeTargetSlots = activeTargets.Select(active => active.Slot);
-                var outstandingSlots = _farmMarchBusy.Keys
-                    .Concat(_farmOutcomeUnknownSinceUtc.Keys)
-                    .Where(index => index != slot.Index)
-                    .Distinct()
-                    .Select(index => _farmMarchCompositions.TryGetValue(index, out var composition)
-                        ? composition
-                        : _farmPlan?.Slots.FirstOrDefault(active => active.Index == index))
-                    .Where(active => active is not null)
-                    .Cast<AutoFarmSlotPayload>();
-                activeSlots = activeTargetSlots
-                    .Concat(outstandingSlots)
-                    .DistinctBy(active => active.Index)
-                    .ToArray();
-                var activeSlotIndexes = activeSlots.Select(active => active.Index).ToHashSet();
-                otherSlotsAwaitingLeader = _farmPlan is { Enabled: true } currentPlan &&
-                    currentPlan.Slots.Any(candidate => candidate.Enabled && candidate.Index < currentPlan.SlotLimit &&
-                        candidate.Index != slot.Index && !activeSlotIndexes.Contains(candidate.Index));
+                reservations = CollectFarmArmyReservations(slot.Index);
                 singleHeroFallback = _farmSingleHeroFallbackSlots.Contains(slot.Index);
-                foreach (var expiredHero in _farmRejectedHeroesUntilUtc
-                             .Where(pair => pair.Value <= DateTime.UtcNow)
-                             .Select(pair => pair.Key)
-                             .ToArray())
-                {
-                    _farmRejectedHeroesUntilUtc.Remove(expiredHero);
-                }
-                foreach (var expiredTroop in _farmRejectedTroopsUntilUtc
-                             .Where(pair => pair.Value <= DateTime.UtcNow)
-                             .Select(pair => pair.Key)
-                             .ToArray())
-                {
-                    _farmRejectedTroopsUntilUtc.Remove(expiredTroop);
-                }
-                unavailableHeroes = activeSlots
-                    .SelectMany(active => new[] { active.Hero1, active.Hero2 })
-                    .Where(heroId => heroId != 0)
-                    .Concat(_farmRejectedHeroesUntilUtc.Keys)
-                    .ToHashSet();
-                reservedTroops = new Dictionary<uint, ulong>();
-                foreach (var active in activeSlots)
-                {
-                    var activeTroops = active.DispatchTroops.Count > 0
-                        ? active.DispatchTroops
-                        : active.TroopId != 0 && active.TroopCount != 0
-                            ? [new AutoFarmTroopStack(active.TroopId, active.TroopCount)]
-                            : [];
-                    foreach (var activeTroop in activeTroops)
-                    {
-                        var reserved = reservedTroops.GetValueOrDefault(activeTroop.TroopId);
-                        reservedTroops[activeTroop.TroopId] = reserved +
-                            Math.Min(ulong.MaxValue - reserved, activeTroop.Count);
-                    }
-                }
-                foreach (var rejectedTroop in _farmRejectedTroopsUntilUtc.Keys)
-                    reservedTroops[rejectedTroop] = ulong.MaxValue;
             }
+            var activeTargets = reservations.ActiveTargets;
+            var activeSlots = reservations.ActiveSlots;
+            var unavailableHeroes = reservations.UnavailableHeroes;
+            var reservedTroops = reservations.ReservedTroops;
+            var otherSlotsAwaitingLeader = reservations.OtherSlotsAwaitingLeader;
 
             var automaticComposition = slot.Hero1 == 0 && slot.Hero2 == 0;
             if ((!automaticComposition && slot.Hero1 != 0 && unavailableHeroes.Contains(slot.Hero1)) ||
@@ -14923,6 +15360,92 @@ public sealed class BackendService : IDisposable
             {
                 Log($"Auto Farm slot {slotIndex + 1}: the recall could not be sent: {exception.Message}", "warn");
             }
+        }
+
+        private sealed record FarmArmyReservations(
+            FarmTargetMachine[] ActiveTargets,
+            AutoFarmSlotPayload[] ActiveSlots,
+            HashSet<ulong> UnavailableHeroes,
+            Dictionary<uint, ulong> ReservedTroops,
+            bool OtherSlotsAwaitingLeader);
+
+        // Caller must hold _farmLock. Pass -1 to exclude no farm slot (radar dispatch).
+        private FarmArmyReservations CollectFarmArmyReservations(int excludedSlotIndex)
+        {
+            var activeTargets = _farmTargets.Targets
+                .Where(active => active.Slot.Index != excludedSlotIndex)
+                .ToArray();
+            var activeTargetSlots = activeTargets.Select(active => active.Slot);
+            var outstandingSlots = _farmMarchBusy.Keys
+                .Concat(_farmOutcomeUnknownSinceUtc.Keys)
+                .Where(index => index != excludedSlotIndex)
+                .Distinct()
+                .Select(index => _farmMarchCompositions.TryGetValue(index, out var composition)
+                    ? composition
+                    : _farmPlan?.Slots.FirstOrDefault(active => active.Index == index))
+                .Where(active => active is not null)
+                .Cast<AutoFarmSlotPayload>();
+            var activeSlots = activeTargetSlots
+                .Concat(outstandingSlots)
+                .DistinctBy(active => active.Index)
+                .ToArray();
+            var activeSlotIndexes = activeSlots.Select(active => active.Index).ToHashSet();
+            var otherSlotsAwaitingLeader = _farmPlan is { Enabled: true } currentPlan &&
+                currentPlan.Slots.Any(candidate => candidate.Enabled && candidate.Index < currentPlan.SlotLimit &&
+                    candidate.Index != excludedSlotIndex && !activeSlotIndexes.Contains(candidate.Index));
+            foreach (var expiredHero in _farmRejectedHeroesUntilUtc
+                         .Where(pair => pair.Value <= DateTime.UtcNow)
+                         .Select(pair => pair.Key)
+                         .ToArray())
+            {
+                _farmRejectedHeroesUntilUtc.Remove(expiredHero);
+            }
+            foreach (var expiredTroop in _farmRejectedTroopsUntilUtc
+                         .Where(pair => pair.Value <= DateTime.UtcNow)
+                         .Select(pair => pair.Key)
+                         .ToArray())
+            {
+                _farmRejectedTroopsUntilUtc.Remove(expiredTroop);
+            }
+            var unavailableHeroes = activeSlots
+                .SelectMany(active => new[] { active.Hero1, active.Hero2 })
+                .Where(heroId => heroId != 0)
+                .Concat(_farmRejectedHeroesUntilUtc.Keys)
+                .ToHashSet();
+            var reservedTroops = new Dictionary<uint, ulong>();
+            foreach (var active in activeSlots)
+            {
+                var activeTroops = active.DispatchTroops.Count > 0
+                    ? active.DispatchTroops
+                    : active.TroopId != 0 && active.TroopCount != 0
+                        ? [new AutoFarmTroopStack(active.TroopId, active.TroopCount)]
+                        : [];
+                foreach (var activeTroop in activeTroops)
+                {
+                    var reserved = reservedTroops.GetValueOrDefault(activeTroop.TroopId);
+                    reservedTroops[activeTroop.TroopId] = reserved +
+                        Math.Min(ulong.MaxValue - reserved, activeTroop.Count);
+                }
+            }
+            lock (_growUpLock)
+            {
+                foreach (var army in _radarArmies.Values)
+                {
+                    if (army.Hero1 != 0)
+                        unavailableHeroes.Add(army.Hero1);
+                    if (army.Hero2 != 0)
+                        unavailableHeroes.Add(army.Hero2);
+                    foreach (var radarTroop in army.Troops)
+                    {
+                        var reserved = reservedTroops.GetValueOrDefault(radarTroop.TroopId);
+                        reservedTroops[radarTroop.TroopId] = reserved +
+                            Math.Min(ulong.MaxValue - reserved, radarTroop.Count);
+                    }
+                }
+            }
+            foreach (var rejectedTroop in _farmRejectedTroopsUntilUtc.Keys)
+                reservedTroops[rejectedTroop] = ulong.MaxValue;
+            return new FarmArmyReservations(activeTargets, activeSlots, unavailableHeroes, reservedTroops, otherSlotsAwaitingLeader);
         }
 
         /// <summary>
@@ -17755,6 +18278,9 @@ public sealed class BackendService : IDisposable
                     break;
                 case Protocol.RadarRewardReply:
                     HandleRadarRewardReply(body);
+                    break;
+                case Protocol.RadarAcceptReply:
+                    HandleRadarAcceptReply(body);
                     break;
                 case Protocol.UpdateItemNotice:
                     try

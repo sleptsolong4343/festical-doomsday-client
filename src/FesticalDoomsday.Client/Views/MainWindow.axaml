@@ -92,6 +92,7 @@
                         <Separator />
                         <MenuItem Header="{loc:Loc Key=MenuAssignGroup}" Click="AssignSelectedMenu_Click" />
                         <MenuItem Header="{loc:Loc Key=MenuRemoveGroup}" Click="RemoveSelectedGroupMenu_Click" />
+                        <MenuItem Header="{loc:Loc Key=MenuDeleteSelectedAccounts}" Click="DeleteSelectedAccountsMenu_Click" />
                         <Separator />
                         <MenuItem x:Name="JoinSelectedMenuItem" Header="{loc:Loc Key=MenuJoinAlliance}" 
                             Click="JoinSelectedMenu_Click" ToolTip.Tip="Requires a connected account" />
