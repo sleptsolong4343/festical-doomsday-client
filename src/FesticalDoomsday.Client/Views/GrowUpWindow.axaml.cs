@@ -58,6 +58,7 @@ public partial class GrowUpWindow : Window
         // The form has no window border; it is moved by pressing it anywhere.
         WindowDrag.Attach(this);
 
+        SyncTargets(account?.GrowUpResearchTarget ?? false, account?.GrowUpHeroesTarget ?? false);
         UpdateStartButton();
         RebuildHistory();
         if (account is { IsConnected: false })
@@ -67,8 +68,13 @@ public partial class GrowUpWindow : Window
     /// <summary>The account this form belongs to.</summary>
     public AccountSession? Account { get; }
 
+    private bool _syncingTargets;
+
     /// <summary>Raised by Start with the selected targets (city, research, heroes) and the bag-resources choice.</summary>
     public event Action<AccountSession, bool, bool, bool, bool>? StartRequested;
+
+    /// <summary>Raised when the research or heroes checkbox is changed by the user.</summary>
+    public event Action<AccountSession, bool, bool>? TargetsChanged;
 
     /// <summary>Raised by the same button while GrowUP is running.</summary>
     public event Action<AccountSession>? StopRequested;
@@ -432,6 +438,23 @@ public partial class GrowUpWindow : Window
             flat);
     }
 
+    /// <summary>Mirrors research/heroes targets changed elsewhere (the top bar) without raising TargetsChanged.</summary>
+    public void SyncTargets(bool research, bool heroes)
+    {
+        _syncingTargets = true;
+        try
+        {
+            ResearchCheck.IsChecked = research;
+            HeroesCheck.IsChecked = heroes;
+        }
+        finally
+        {
+            _syncingTargets = false;
+        }
+
+        UpdateStartButton();
+    }
+
     private bool AnyTargetChecked =>
         CityCheck.IsChecked == true || ResearchCheck.IsChecked == true || HeroesCheck.IsChecked == true;
 
@@ -462,7 +485,12 @@ public partial class GrowUpWindow : Window
 
     // ---- events ------------------------------------------------------------
 
-    private void TargetCheck_Changed(object? sender, RoutedEventArgs e) => UpdateStartButton();
+    private void TargetCheck_Changed(object? sender, RoutedEventArgs e)
+    {
+        UpdateStartButton();
+        if (!_syncingTargets && Account is { } account)
+            TargetsChanged?.Invoke(account, ResearchCheck.IsChecked == true, HeroesCheck.IsChecked == true);
+    }
 
     private void StartButton_Click(object? sender, RoutedEventArgs e)
     {

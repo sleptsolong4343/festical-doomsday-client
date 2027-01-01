@@ -202,8 +202,11 @@ public static class CityGrowthPlanner
     public const uint LookoutTowerItemId = 40170;
     public const uint LookoutTowerMinCastleLevel = 16;
 
-    // Headquarters upgrades never wait for these buildings, even if a catalog rule lists them.
-    private static readonly HashSet<uint> CastleIgnoredPrerequisites = [1010, 1011, 1015, 1016];
+    // Headquarters planning never waits for these buildings, even if a catalog rule lists them. After the server
+    // refuses a headquarters upgrade with 5206, the ones the city already has are upgraded in place and never placed.
+    // Barracks is #1035 on the server; #1010 is not a city building.
+    private static readonly HashSet<uint> CastleIgnoredPrerequisites = [1011, 1015, 1016, 1035];
+    public static IReadOnlySet<uint> CastleIgnoredPrerequisiteIds => CastleIgnoredPrerequisites;
 
     // Decorations (ID 4000 and up) are never built to satisfy a base-building gap, and Ruby (resource type 1, id 1)
     // is not in the balances, so a rule that costs Ruby can never become ready.
@@ -375,12 +378,12 @@ public static class CityGrowthPlanner
         IReadOnlySet<uint>? temporarilyRejectedBuildingTypes,
         HashSet<(uint BuildingId, uint Level)> visiting)
     {
+        if (temporarilyRejectedBuildingTypes?.Contains(buildingId) ?? false)
+            return Blocked(buildingId, buildings.TryGetValue(buildingId, out var rejected) ? rejected.Level : 0,
+                targetLevel, rootBuildingId, rootLevel, "server_blocked", null, null);
         if (!buildings.TryGetValue(buildingId, out var building))
             return Blocked(buildingId, 0, targetLevel, rootBuildingId, rootLevel, "missing_building", null,
                 new CityBuildingRequirement(buildingId, targetLevel));
-        if (temporarilyRejectedBuildingTypes?.Contains(buildingId) ?? false)
-            return Blocked(buildingId, building.Level, targetLevel, rootBuildingId, rootLevel,
-                "server_blocked", null, null);
         if (building.Level >= targetLevel)
             return null;
         if (activeTypes.Contains(buildingId))
@@ -413,6 +416,9 @@ public static class CityGrowthPlanner
                 : 0;
             if (currentLevel >= prerequisite.Level)
                 continue;
+            if (temporarilyRejectedBuildingTypes?.Contains(prerequisite.BuildingId) ?? false)
+                return Blocked(buildingId, building.Level, nextLevel, rootBuildingId, rootLevel,
+                    "server_blocked", null, null);
             if (!buildings.ContainsKey(prerequisite.BuildingId))
                 return Blocked(prerequisite.BuildingId, 0, prerequisite.Level, rootBuildingId, rootLevel,
                     "missing_building", null, prerequisite);

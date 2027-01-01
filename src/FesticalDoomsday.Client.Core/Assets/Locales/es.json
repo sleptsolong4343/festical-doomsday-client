@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "La recogida automática de recompensas está activada: se recogen recompensas cada 30 minutos en todas las cuentas conectadas.",
     "AutoCollectRewardsOff": "La recogida automática de recompensas está desactivada.",
     "GiftCollectPassDone": "Recolección de recompensas terminada: {0} cuenta(s) con recolección, {1} omitidas, {2} fallidas.",
-    "GiftCollectResult": "Recolección de recompensas ({0}): {1} regalos de alianza, {2} recompensas de actividad, {3} recompensas de tienda, {4} reclamos de Alliance Fort.",
+    "GiftCollectResult": "Recolección de recompensas ({0}): {1} regalos de alianza, {2} recompensas de actividad, {3} recompensas de tienda, {4} reclamos de Alliance Fort, {5} recompensas de correo.",
     "AllianceTechnology": "Tecnología de Alianza",
     "AllianceTechnologyTip": "Abre Tecnología de Alianza: cada hora, cada cuenta conectada dona las oportunidades disponibles primero a la tecnología marcada y, si no puede, pasa a otra tecnología abierta; usa la Sustained Battle repetible solo cuando esté desbloqueada.",
     "AllianceTechDonate": "Donar a Tecnología de Alianza",

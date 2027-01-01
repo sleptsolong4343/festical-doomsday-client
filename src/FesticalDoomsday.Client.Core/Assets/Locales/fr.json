@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "Collecte auto des récompenses est activée : les récompenses sont collectées toutes les 30 minutes sur chaque compte connecté.",
     "AutoCollectRewardsOff": "Collecte auto des récompenses est désactivée.",
     "GiftCollectPassDone": "Collecte des récompenses terminée : {0} compte(s) collecté(s), {1} ignoré(s), {2} échoué(s).",
-    "GiftCollectResult": "Collecte des récompenses ({0}) : {1} cadeaux d'alliance, {2} récompenses d'activité, {3} récompenses de boutique, {4} prises d'Alliance Fort.",
+    "GiftCollectResult": "Collecte des récompenses ({0}) : {1} cadeaux d'alliance, {2} récompenses d'activité, {3} récompenses de boutique, {4} prises d'Alliance Fort, {5} récompenses de courrier.",
     "AllianceTechnology": "Alliance Technology",
     "AllianceTechnologyTip": "Ouvre Alliance Technology : chaque heure, donne les chances disponibles de chaque compte connecté à la technologie marquée en premier, puis bascule sur une autre technologie ouverte ; n'utilise Sustained Battle répétable qu'une fois débloquée.",
     "AllianceTechDonate": "Don Alliance Technology",

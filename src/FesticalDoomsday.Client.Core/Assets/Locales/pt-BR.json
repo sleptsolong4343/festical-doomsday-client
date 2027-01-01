@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "A Coleta Automática de Recompensas está ativada: recompensas são coletadas a cada 30 minutos em todas as contas conectadas.",
     "AutoCollectRewardsOff": "A Coleta Automática de Recompensas está desativada.",
     "GiftCollectPassDone": "Coleta de recompensas concluída: {0} conta(s) coletadas, {1} ignoradas, {2} com falha.",
-    "GiftCollectResult": "Coleta de recompensas ({0}): {1} presentes de aliança, {2} recompensas de atividades, {3} recompensas de loja, {4} resgates do Alliance Fort.",
+    "GiftCollectResult": "Coleta de recompensas ({0}): {1} presentes de aliança, {2} recompensas de atividades, {3} recompensas de loja, {4} resgates do Alliance Fort, {5} recompensas de correio.",
     "AllianceTechnology": "Tecnologia da Aliança",
     "AllianceTechnologyTip": "Abra a Tecnologia da Aliança: a cada hora, doe as chances disponíveis em cada conta conectada primeiro para a tecnologia marcada e, se não der, para outra tecnologia aberta; use a Batalha Sustentada repetível apenas depois de desbloqueada.",
     "AllianceTechDonate": "Doar Tecnologia da Aliança",

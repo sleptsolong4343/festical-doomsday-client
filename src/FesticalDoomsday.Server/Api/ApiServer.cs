@@ -79,6 +79,9 @@ public sealed class ApiServer : IAsyncDisposable
         builder.Services.AddSingleton<ITelegramControlBackend>(provider => provider.GetRequiredService<BackendHost>());
         builder.Services.AddSingleton(accountStore ?? new AccountStore(AccountStore.DefaultRegistryPath));
         builder.Services.AddSingleton(telegramSettingsStore ?? new TelegramControlSettingsStore());
+        builder.Services.AddSingleton(provider => new GrowUpRotationService(
+            provider.GetRequiredService<ITelegramControlBackend>(),
+            () => provider.GetRequiredService<AccountStore>().Load()));
         builder.Services.AddSingleton<TelegramControlBotService>();
         builder.Services.AddHostedService(provider => provider.GetRequiredService<TelegramControlBotService>());
         builder.Services.AddOpenApi();

@@ -539,11 +539,13 @@ public partial class MainWindow : Window
         window.StartRequested += OnGrowUpStartRequested;
         window.StopRequested += OnGrowUpStopRequested;
         window.QueueRefreshRequested += OnGrowUpQueueRefreshRequested;
+        window.TargetsChanged += OnGrowUpWindowTargetsChanged;
         window.Closed += (_, _) =>
         {
             window.StartRequested -= OnGrowUpStartRequested;
             window.StopRequested -= OnGrowUpStopRequested;
             window.QueueRefreshRequested -= OnGrowUpQueueRefreshRequested;
+            window.TargetsChanged -= OnGrowUpWindowTargetsChanged;
             if (ReferenceEquals(_growUpWindow, window))
                 _growUpWindow = null;
         };
@@ -558,6 +560,46 @@ public partial class MainWindow : Window
         window.Show(this);
         RequestAccountStats(account);
         OnGrowUpQueueRefreshRequested(account);
+    }
+
+    private void OnGrowUpWindowTargetsChanged(AccountSession account, bool research, bool heroes) =>
+        ApplyGrowUpTargets(new[] { account }, research, heroes);
+
+    /// <summary>
+    /// Stores the research/heroes targets on each account and, for running GrowUP,
+    /// pushes them to the backend. A null value keeps the account's current setting.
+    /// </summary>
+    private void ApplyGrowUpTargets(IEnumerable<AccountSession> accounts, bool? research, bool? heroes)
+    {
+        foreach (var account in accounts)
+        {
+            var nextResearch = research ?? account.GrowUpResearchTarget;
+            var nextHeroes = heroes ?? account.GrowUpHeroesTarget;
+            if (nextResearch == account.GrowUpResearchTarget && nextHeroes == account.GrowUpHeroesTarget)
+                continue;
+
+            account.GrowUpResearchTarget = nextResearch;
+            account.GrowUpHeroesTarget = nextHeroes;
+            SyncGrowUpWindowTargets(account);
+            if (account.GrowUpEnabled && account.IsConnected)
+            {
+                TrySendToBackend(account, new
+                {
+                    action = "growup_targets",
+                    account = account.CapturePath,
+                    research = nextResearch,
+                    heroes = nextHeroes
+                });
+            }
+        }
+
+        UpdateControls();
+    }
+
+    private void SyncGrowUpWindowTargets(AccountSession account)
+    {
+        if (_growUpWindow is { } window && ReferenceEquals(window.Account, account))
+            window.SyncTargets(account.GrowUpResearchTarget, account.GrowUpHeroesTarget);
     }
 
     private void OnGrowUpQueueRefreshRequested(AccountSession account)
@@ -1414,12 +1456,34 @@ public partial class MainWindow : Window
             return;
 
         _workspaceService.ApplySidebarSelection(_workspace, row);
+        RememberSelectedGroup();
         RefreshAllianceFilters();
         UpdateVisibleAccounts();
 
         UpdateControls();
         UpdateConnectionStatus();
         UpdateStatusLine();
+    }
+
+    private void RememberSelectedGroup()
+    {
+        var group = _workspace.GroupFilter switch
+        {
+            "__all__" when _workspace.AllianceFilter is not ("__all__" or "__none__") => _workspace.AllianceFilter,
+            "__all__" => TelegramGroupCatalog.AllAccountsKey,
+            "__nogroup__" => "No Group",
+            var name => name
+        };
+        try
+        {
+            var settings = _telegramBotHost?.Settings ??
+                           new TelegramControlSettingsStore(TelegramControlSettingsStore.ClientAppDataPath);
+            settings.RememberGroup(group);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        {
+            AddLog($"Could not save the selected group: {exception.Message}", "warn");
+        }
     }
 
     /// <summary>Repaints every part of the window that depends on account state.</summary>
@@ -1772,6 +1836,16 @@ public partial class MainWindow : Window
         GrowUpGroupButton.Content = Localizer.Instance[
             connectedAccounts.Any(account => account.GrowUpEnabled) ? "GrowUpGroupOn" : "GrowUpButton"];
         GrowUpGroupButton.IsEnabled = connectedAccounts.Length > 0 && !busy;
+        var researchTargetOn = actionAccounts.Any(account => account.GrowUpResearchTarget);
+        GrowUpResearchToggleButton.Content = Localizer.Instance[
+            researchTargetOn ? "GrowUpToggleResearchOn" : "GrowUpToggleResearchOff"];
+        GrowUpResearchToggleButton.Classes.Set("active", researchTargetOn);
+        GrowUpResearchToggleButton.IsEnabled = actionAccounts.Count > 0;
+        var heroesTargetOn = actionAccounts.Any(account => account.GrowUpHeroesTarget);
+        GrowUpHeroesToggleButton.Content = Localizer.Instance[
+            heroesTargetOn ? "GrowUpToggleHeroesOn" : "GrowUpToggleHeroesOff"];
+        GrowUpHeroesToggleButton.Classes.Set("active", heroesTargetOn);
+        GrowUpHeroesToggleButton.IsEnabled = actionAccounts.Count > 0;
         GrowUpRotationButton.Content = Localizer.Instance[
             _growUpRotationEnabled ? "GrowUpRotationOn" : "GrowUpRotationStart"];
         GrowUpRotationButton.IsEnabled = _growUpRotationEnabled || (connectedAccounts.Length > 0 && !busy);
@@ -2171,6 +2245,20 @@ public partial class MainWindow : Window
         UpdateControls();
     }
 
+    private void GrowUpResearchToggle_Click(object? sender, RoutedEventArgs e)
+    {
+        var targets = GetSelectedOrAllAccounts();
+        var enable = !targets.Any(account => account.GrowUpResearchTarget);
+        ApplyGrowUpTargets(targets, research: enable, heroes: null);
+    }
+
+    private void GrowUpHeroesToggle_Click(object? sender, RoutedEventArgs e)
+    {
+        var targets = GetSelectedOrAllAccounts();
+        var enable = !targets.Any(account => account.GrowUpHeroesTarget);
+        ApplyGrowUpTargets(targets, research: null, heroes: enable);
+    }
+
     private void GrowUpRotation_Click(object? sender, RoutedEventArgs e)
     {
         RunGrowUpRotationSafely(() =>
@@ -2381,6 +2469,8 @@ public partial class MainWindow : Window
             action = "growup_start",
             account = account.CapturePath,
             mode = "city",
+            research = account.GrowUpResearchTarget,
+            heroes = account.GrowUpHeroesTarget,
             use_bag_resources = false
         });
 
@@ -2639,7 +2729,8 @@ public partial class MainWindow : Window
                 wood_millions = wood.Value,
                 steel_millions = steel.Value,
                 oil_millions = oil.Value,
-                use_bag_resources = true
+                use_bag_resources = true,
+                split_total = true
             }))
         {
             SetStatus(Localizer.Instance.Format("BulkTransportQueued", targets.Length), "success");

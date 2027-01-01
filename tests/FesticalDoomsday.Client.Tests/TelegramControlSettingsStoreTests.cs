@@ -38,6 +38,19 @@ public sealed class TelegramControlSettingsStoreTests
     }
 
     [Fact]
+    public void Validate_RejectsRotationValuesOutsideTheSupportedRange()
+    {
+        Assert.Throws<ArgumentException>(() => new TelegramControlConfiguration { RotationBatchSize = 0 }.Validate());
+        Assert.Throws<ArgumentException>(() =>
+            new TelegramControlConfiguration { RotationBatchSize = GrowUpRotationService.MaxBatchSize + 1 }.Validate());
+        Assert.Throws<ArgumentException>(() => new TelegramControlConfiguration { RotationBatchMinutes = 0 }.Validate());
+        Assert.Throws<ArgumentException>(() =>
+            new TelegramControlConfiguration { RotationBatchMinutes = GrowUpRotationService.MaxMinutes + 1 }.Validate());
+
+        new TelegramControlConfiguration { RotationBatchSize = 15, RotationBatchMinutes = 10 }.Validate();
+    }
+
+    [Fact]
     public async Task EmbeddedHost_CanRestartWithoutAnHttpApiServer()
     {
         var directory = Path.Combine(Path.GetTempPath(), "telegram-host-" + Guid.NewGuid().ToString("N"));

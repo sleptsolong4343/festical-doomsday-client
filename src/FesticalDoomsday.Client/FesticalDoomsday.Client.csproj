@@ -57,6 +57,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\FesticalDoomsday.Client.Core\FesticalDoomsday.Client.Core.csproj" />
+    <!-- The headless mode hosts the API server composition (backend, Telegram bot, rotation). -->
+    <ProjectReference Include="..\FesticalDoomsday.Server\FesticalDoomsday.Server.csproj" />
   </ItemGroup>
 
 </Project>

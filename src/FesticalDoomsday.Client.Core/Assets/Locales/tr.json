@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "Ödülleri Otomatik Topla açık: bağlı her hesapta ödüller her 30 dakikada bir toplanır.",
     "AutoCollectRewardsOff": "Ödülleri Otomatik Topla kapalı.",
     "GiftCollectPassDone": "Ödül toplama bitti: {0} hesap toplandı, {1} atlandı, {2} başarısız.",
-    "GiftCollectResult": "Ödül toplama ({0}): {1} ittifak hediyesi, {2} etkinlik ödülü, {3} dükkan ödülü, {4} Alliance Fort talebi.",
+    "GiftCollectResult": "Ödül toplama ({0}): {1} ittifak hediyesi, {2} etkinlik ödülü, {3} dükkan ödülü, {4} Alliance Fort talebi, {5} posta ödülü.",
     "AllianceTechnology": "İttifak Teknolojisi",
     "AllianceTechnologyTip": "İttifak Teknolojisi'ni aç: her saat, bağlı her hesaptaki mevcut şansları önce işaretli teknolojiye bağışla, sonra açık başka bir teknolojiye geç; tekrarlanabilir Sustained Battle'ı yalnızca açıldıktan sonra kullan.",
     "AllianceTechDonate": "İttifak Teknolojisi Bağışı",

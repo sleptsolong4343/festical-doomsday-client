@@ -81,6 +81,13 @@ public sealed class AutoFarmSlotPayload
     [JsonIgnore]
     public IReadOnlyList<AutoFarmTroopStack> DispatchTroops { get; set; } = [];
 
+    public AutoFarmSlotPayload WithResource(uint resource)
+    {
+        var copy = (AutoFarmSlotPayload)MemberwiseClone();
+        copy.Resource = resource;
+        return copy;
+    }
+
     [JsonIgnore]
     public ulong TroopCountForDispatch
     {

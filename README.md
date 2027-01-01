@@ -84,6 +84,14 @@ opcode table. See [docs/update-client.md](docs/update-client.md).
 5. **Custom server** — type a host/IP and enable *Use Custom Server* for new connections without editing files.
 5. **Console** — one shared log; the log-level button cycles Off/Normal/Debug. Shortcuts: `Ctrl+O` add JSON, `Ctrl+B` build from capture, `Ctrl+L` clear console.
 
+## Headless mode (Linux server)
+
+```bash
+./FesticalDoomsdayClient --headless
+```
+
+Runs the backend, the API server, the Telegram control bot and the GrowUP rotation without creating any window — no `xvfb` is needed. It connects the accounts of the group picked last (Telegram bot or window; all accounts if none was saved). Type `help` for the console commands; under `systemd` it simply runs until `SIGTERM`.
+
 ## Build from source
 
 ```bash

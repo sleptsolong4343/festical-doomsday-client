@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "جمع المكافآت التلقائي مفعّل: تُجمع المكافآت كل 30 دقيقة على كل حساب متصل.",
     "AutoCollectRewardsOff": "جمع المكافآت التلقائي معطّل.",
     "GiftCollectPassDone": "انتهى جمع المكافآت: جُمعت في {0} حساب/حسابات، وتُخطّي {1}، وفشل {2}.",
-    "GiftCollectResult": "جمع المكافآت ({0}): {1} هدية تحالف، {2} مكافأة أنشطة، {3} مكافأة متجر، {4} مطالبة Alliance Fort.",
+    "GiftCollectResult": "جمع المكافآت ({0}): {1} هدية تحالف، {2} مكافأة أنشطة، {3} مكافأة متجر، {4} مطالبة Alliance Fort، {5} مكافأة بريد.",
     "AllianceTechnology": "Alliance Technology",
     "AllianceTechnologyTip": "افتح Alliance Technology: كل ساعة، تبرّع بالفرص المتاحة على كل حساب متصل إلى التقنية المعلّمة أولًا، ثم انتقل إلى تقنية مفتوحة أخرى؛ ولا تستخدم Sustained Battle القابلة للتكرار إلا بعد فتحها.",
     "AllianceTechDonate": "التبرع لـ Alliance Technology",

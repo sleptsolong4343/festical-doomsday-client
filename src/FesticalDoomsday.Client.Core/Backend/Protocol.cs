@@ -270,6 +270,9 @@ public sealed class CityInfoSnapshot
     public bool SecondQueueOpen { get; init; }
     public int ErrorCode { get; init; }
 
+    /// <summary>Building records this client could not decode; when non-zero, Buildings may be incomplete.</summary>
+    public int SkippedBuildingRecords { get; init; }
+
     /// <summary>CityInfo.NoobId: the tutorial variant that decides which fog covers each tile.</summary>
     public uint NoobId { get; init; }
 
@@ -1884,27 +1887,59 @@ public static class Protocol
     /// <summary>KMsgCl2GsenterGameRequest - the empty 0x27A1 that starts the world load.</summary>
     public static byte[] BuildEnterGame() => Pack(EnterGame);
 
+    /// <summary>
+    /// <c>MsgCL2GSMailListRequest</c> (0x2785). The layout has only the repeated <c>Id</c> field,
+    /// and the server rejects an empty list with error 2, so at least one announced id is required.
+    /// </summary>
     public static byte[] BuildMailListRequest(IReadOnlyList<ulong> mailIds)
     {
         if (mailIds is null || mailIds.Count == 0 || mailIds.Any(id => id == 0))
             throw new ArgumentException("At least one nonzero mail id is required.", nameof(mailIds));
 
         const string message = "MsgCL2GSMailListRequest";
-        var fields = mailIds.Distinct()
-            .Select(id => FVarint(LayoutField(message, "Id", 1), id))
-            .ToArray();
-        return Pack(MailListRequest, Concat(fields));
+        var packedIds = Concat(mailIds.Distinct().Select(EncVarint).ToArray());
+        return Pack(MailListRequest, FBytes(LayoutField(message, "Id", 1), packedIds));
     }
 
     public static IReadOnlyList<ulong> ParseMailIdListNotice(byte[] body)
     {
         const string message = "MsgGS2CLMailIDListNotice";
         var idField = LayoutField(message, "Id", 1);
-        return Parse(body)
-            .Where(field => field.Number == idField && field.IsVarint && field.Varint != 0)
-            .Select(field => field.Varint)
-            .Distinct()
-            .ToArray();
+        var ids = new List<ulong>();
+        foreach (var field in Parse(body).Where(field => field.Number == idField))
+        {
+            // The server packs the repeated ids into one length-delimited field;
+            // a plain varint per id is still accepted.
+            if (field.IsVarint)
+            {
+                ids.Add(field.Varint);
+                continue;
+            }
+
+            if (!field.IsBytes)
+                continue;
+            var position = 0;
+            while (position < field.Data.Length)
+            {
+                var (value, next) = DecVarint(field.Data, position);
+                ids.Add(value);
+                position = next;
+            }
+        }
+
+        return ids.Where(id => id != 0).Distinct().ToArray();
+    }
+
+    /// <summary>
+    /// Decode a <c>MsgGS2CLMailNewNotice</c> (0x2787) and return the id of the
+    /// mail it announces, or 0 when the notice carries none.
+    /// </summary>
+    public static ulong ParseMailNewNoticeId(byte[] body)
+    {
+        var mailBytes = GetBytes(Parse(body), LayoutField("MsgGS2CLMailNewNotice", "Mail", 1));
+        if (mailBytes is null)
+            return 0;
+        return GetVarint(Parse(mailBytes), LayoutField("MailInfo", "Id", 1));
     }
 
     public static MailListReply ParseMailListReply(byte[] body)
@@ -4738,6 +4773,7 @@ public static class Protocol
 
         var buildings = new List<CityBuildingInfo>();
         var unbuilt = new List<CityBuildingInfo>();
+        var skippedRecords = 0;
         var cityFields = Parse(cityBytes);
         var noobId = CheckedUInt32(GetVarint(cityFields, LayoutField("CityInfo", "NoobId", 7)));
         foreach (var field in cityFields)
@@ -4767,6 +4803,7 @@ public static class Protocol
             catch (ProtocolError)
             {
                 // Skip an individual building record that this game build cannot decode.
+                skippedRecords++;
             }
         }
 
@@ -4776,6 +4813,7 @@ public static class Protocol
             {
                 Buildings = buildings,
                 UnbuiltBuildings = unbuilt,
+                SkippedBuildingRecords = skippedRecords,
                 CityKnown = true,
                 NoobId = noobId,
                 ErrorCode = snapshot.ErrorCode
@@ -4788,6 +4826,7 @@ public static class Protocol
         {
             Buildings = buildings,
             UnbuiltBuildings = unbuilt,
+            SkippedBuildingRecords = skippedRecords,
             Works = queueSnapshot.Works,
             QueueSlots = queueSnapshot.QueueSlots,
             CityKnown = true,

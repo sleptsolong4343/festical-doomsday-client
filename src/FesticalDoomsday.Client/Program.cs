@@ -2,6 +2,10 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using FesticalDoomsday.Client.Models;
 using FesticalDoomsday.Client.Services;
+using FesticalDoomsday.Server;
+using FesticalDoomsday.Server.Api;
+using FesticalDoomsday.Server.Backend;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Win32;
 
 namespace FesticalDoomsday.Client;
@@ -64,8 +68,8 @@ internal static class Program
     }
 
     /// <summary>
-    /// Runs the backend, the Telegram control bot and GrowUP rotation without a window (Linux VPS).
-    /// Commands are read from stdin; logs go to the console.
+    /// Runs the API server (backend, Telegram control bot and GrowUP rotation) without a window (Linux VPS).
+    /// Avalonia is never initialized. Commands are read from stdin; logs go to the console.
     /// </summary>
     private static async Task RunHeadlessAsync()
     {
@@ -77,23 +81,25 @@ internal static class Program
         };
         using var sigterm = RegisterSigterm(shutdown);
 
-        var accounts = new AccountStore(AccountStore.DefaultRegistryPath);
-        var bridge = BackendBridge.CreateForLines(line => Console.WriteLine(line));
-        var backend = new BackendBridgeTelegramBackend(bridge, new EventHub());
-        EmbeddedTelegramBotHost? host = null;
+        var session = new BackendBridgeSession();
+        session.EventReceived += PrintHeadlessEvent;
+        ApiServer? server = null;
         try
         {
-            bridge.Start();
-            host = new EmbeddedTelegramBotHost(bridge, AccountStore.DefaultRegistryPath,
-                TelegramControlSettingsStore.ClientAppDataPath);
-            await host.RestartAsync(shutdown.Token);
-            HeadlessLog("Telegram control bot started (it stays idle until BotToken is set).");
+            var accounts = new AccountStore(AccountStore.DefaultRegistryPath);
+            var settings = new TelegramControlSettingsStore(TelegramControlSettingsStore.ClientAppDataPath);
+            server = await ApiServer.StartAsync(ServerSettingsStore.LoadOrCreate().Settings, session, accounts,
+                settings, shutdown.Token);
+            var backend = server.Services.GetRequiredService<BackendHost>();
+            var rotation = server.Services.GetRequiredService<GrowUpRotationService>();
+            HeadlessLog($"API server listening on {server.BaseAddress}. " +
+                        "Telegram control bot started (it stays idle until BotToken is set).");
 
-            await ConnectAccountsAsync(bridge, accounts.Load(), shutdown.Token);
-            bridge.Send(new { action = "auto_connect_set", enabled = true });
+            backend.Send(new { action = "auto_connect_set", enabled = true });
+            ConnectAccounts(backend, HeadlessGroupAccounts(accounts, settings));
             HeadlessLog("Auto Connect enabled. Type 'help' for commands.");
 
-            await RunHeadlessCommandsAsync(bridge, host, backend, accounts, shutdown);
+            await RunHeadlessCommandsAsync(backend, rotation, accounts, settings, shutdown);
         }
         catch (OperationCanceledException)
         {
@@ -101,11 +107,21 @@ internal static class Program
         finally
         {
             HeadlessLog("Shutting down...");
-            host?.Dispose();
-            backend.Dispose();
-            bridge.Dispose();
+            if (server is not null)
+                await server.DisposeAsync();
+            else
+                session.Dispose();
             HeadlessLog("Stopped.");
         }
+    }
+
+    private static void PrintHeadlessEvent(string line)
+    {
+        // State snapshots are for a UI; printing them all would only waste CPU and the journal.
+        if (line.Contains("\"type\":\"log\"", StringComparison.Ordinal) ||
+            line.Contains("\"type\":\"error\"", StringComparison.Ordinal) ||
+            line.Contains("\"type\":\"connection\"", StringComparison.Ordinal))
+            Console.WriteLine(line);
     }
 
     private static PosixSignalRegistration? RegisterSigterm(CancellationTokenSource shutdown)
@@ -127,22 +143,40 @@ internal static class Program
         }
     }
 
-    private static async Task ConnectAccountsAsync(BackendBridge bridge, IReadOnlyList<string> paths,
-        CancellationToken cancellationToken)
+    /// <summary>The accounts of the group picked last (Telegram bot or window); all when none was saved.</summary>
+    private static IReadOnlyList<string> HeadlessGroupAccounts(AccountStore accounts,
+        TelegramControlSettingsStore settings)
     {
+        var paths = accounts.Load();
+        var group = settings.Current.LastSelectedGroup;
+        if (string.IsNullOrEmpty(group) || group == TelegramGroupCatalog.AllAccountsKey)
+            return paths;
+
+        var selected = paths.Where(path => TelegramGroupCatalog.Matches(new AccountSession(path), group)).ToList();
+        if (selected.Count == 0)
+        {
+            HeadlessLog($"The saved group '{group}' has no accounts; using all accounts.");
+            return paths;
+        }
+
+        HeadlessLog($"Saved group '{group}': {selected.Count} of {paths.Count} accounts.");
+        return selected;
+    }
+
+    private static void ConnectAccounts(BackendHost backend, IReadOnlyList<string> paths)
+    {
+        // The backend's connect queue spaces the logins out.
         foreach (var path in paths)
         {
             try
             {
-                bridge.Send(BuildHeadlessConnectCommand(path));
+                backend.Send(BuildHeadlessConnectCommand(path));
                 HeadlessLog($"Connect queued: {Path.GetFileName(path)}");
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
+            catch (Exception exception)
             {
                 WriteCrash(exception, "Headless connect");
             }
-
-            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
         }
     }
 
@@ -155,8 +189,8 @@ internal static class Program
         return new { action = "connect", account = path, capture_path = path, custom_server_host = customServerHost };
     }
 
-    private static async Task RunHeadlessCommandsAsync(BackendBridge bridge, EmbeddedTelegramBotHost host,
-        BackendBridgeTelegramBackend backend, AccountStore accounts, CancellationTokenSource shutdown)
+    private static async Task RunHeadlessCommandsAsync(BackendHost backend, GrowUpRotationService rotation,
+        AccountStore accounts, TelegramControlSettingsStore settings, CancellationTokenSource shutdown)
     {
         var token = shutdown.Token;
         while (!token.IsCancellationRequested)
@@ -179,26 +213,27 @@ internal static class Program
                 switch (parts[0].ToLowerInvariant())
                 {
                     case "status":
-                        PrintHeadlessStatus(host, backend, accounts.Load());
+                        PrintHeadlessStatus(backend, rotation, accounts.Load());
                         break;
                     case "connect":
-                        await ConnectAccountsAsync(bridge, accounts.Load(), token);
+                        ConnectAccounts(backend, HeadlessGroupAccounts(accounts, settings));
                         break;
                     case "disconnect":
                         foreach (var path in accounts.Load())
-                            bridge.Send(new { action = "disconnect", account = path });
+                            backend.Send(new { action = "disconnect", account = path });
                         HeadlessLog("Disconnect queued for all accounts.");
                         break;
                     case "farm" when argument is "on" or "off":
-                        SetHeadlessFarm(bridge, backend, accounts.Load(), argument == "on");
+                        SetHeadlessFarm(backend, accounts.Load(), argument == "on");
                         break;
                     case "rotation" when argument == "on":
-                        host.Rotation.Start(null, GrowUpRotationPlanner.DefaultBatchSize,
-                            GrowUpRotationPlanner.DefaultBatchMinutes);
+                        var configuration = settings.Current;
+                        rotation.Start(HeadlessGroupAccounts(accounts, settings), configuration.RotationBatchSize,
+                            configuration.RotationBatchMinutes);
                         HeadlessLog("Rotation: Building + Training started.");
                         break;
                     case "rotation" when argument == "off":
-                        host.Rotation.Stop();
+                        rotation.Stop();
                         HeadlessLog("Rotation: Building + Training stopped.");
                         break;
                     case "exit":
@@ -220,18 +255,17 @@ internal static class Program
         }
     }
 
-    private static void PrintHeadlessStatus(EmbeddedTelegramBotHost host, BackendBridgeTelegramBackend backend,
+    private static void PrintHeadlessStatus(BackendHost backend, GrowUpRotationService rotation,
         IReadOnlyList<string> paths)
     {
         var connected = paths.Count(path => backend.IsConnected(path));
         HeadlessLog($"Accounts: {paths.Count}, connected: {connected}, " +
-                    $"Rotation: Building + Training: {(host.Rotation.IsEnabled ? "on" : "off")}");
+                    $"Rotation: Building + Training: {(rotation.IsEnabled ? "on" : "off")}");
         foreach (var path in paths)
             HeadlessLog($"  {Path.GetFileName(path)}: {(backend.IsConnected(path) ? "connected" : "disconnected")}");
     }
 
-    private static void SetHeadlessFarm(BackendBridge bridge, BackendBridgeTelegramBackend backend,
-        IReadOnlyList<string> paths, bool enable)
+    private static void SetHeadlessFarm(BackendHost backend, IReadOnlyList<string> paths, bool enable)
     {
         var accepted = 0;
         foreach (var path in paths)
@@ -240,7 +274,7 @@ internal static class Program
             var command = TelegramControlBotService.BuildFarmToggleCommand(path, enable);
             if (!backend.IsConnected(path))
                 continue;
-            bridge.Send(command);
+            backend.Send(command);
             accepted++;
         }
         HeadlessLog($"Auto Farm {(enable ? "start" : "stop")} sent to {accepted} connected accounts.");

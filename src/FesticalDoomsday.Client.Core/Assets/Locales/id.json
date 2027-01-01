@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "Kumpulkan Hadiah Otomatis aktif: hadiah dikumpulkan setiap 30 menit di setiap akun terhubung.",
     "AutoCollectRewardsOff": "Kumpulkan Hadiah Otomatis nonaktif.",
     "GiftCollectPassDone": "Pengumpulan hadiah selesai: {0} akun terkumpul, {1} dilewati, {2} gagal.",
-    "GiftCollectResult": "Kumpulkan hadiah ({0}): {1} hadiah aliansi, {2} hadiah aktivitas, {3} hadiah toko, {4} klaim Alliance Fort.",
+    "GiftCollectResult": "Kumpulkan hadiah ({0}): {1} hadiah aliansi, {2} hadiah aktivitas, {3} hadiah toko, {4} klaim Alliance Fort, {5} hadiah surat.",
     "AllianceTechnology": "Alliance Technology",
     "AllianceTechnologyTip": "Buka Alliance Technology: setiap jam, donasikan kesempatan yang tersedia di setiap akun terhubung ke teknologi bertanda dulu, lalu beralih ke teknologi terbuka lain; gunakan Sustained Battle yang bisa diulang hanya setelah terbuka.",
     "AllianceTechDonate": "Donasi Alliance Technology",

@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "Tự động nhận thưởng đang bật: thưởng được nhận mỗi 30 phút trên mọi tài khoản đã kết nối.",
     "AutoCollectRewardsOff": "Tự động nhận thưởng đang tắt.",
     "GiftCollectPassDone": "Đã nhận thưởng xong: {0} tài khoản đã nhận, {1} bỏ qua, {2} thất bại.",
-    "GiftCollectResult": "Nhận thưởng ({0}): {1} quà liên minh, {2} thưởng sự kiện, {3} thưởng cửa hàng, {4} lần nhặt Alliance Fort.",
+    "GiftCollectResult": "Nhận thưởng ({0}): {1} quà liên minh, {2} thưởng sự kiện, {3} thưởng cửa hàng, {4} lần nhặt Alliance Fort, {5} thưởng thư.",
     "AllianceTechnology": "Công nghệ liên minh",
     "AllianceTechnologyTip": "Mở Công nghệ liên minh: mỗi giờ, dùng các lượt sẵn có trên mỗi tài khoản đã kết nối để đóng góp cho công nghệ được đánh dấu trước, rồi mới chuyển sang công nghệ đang mở khác; chỉ dùng Sustained Battle lặp lại khi đã mở khóa.",
     "AllianceTechDonate": "Đóng góp công nghệ liên minh",

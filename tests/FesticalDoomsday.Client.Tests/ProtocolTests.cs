@@ -36,7 +36,18 @@ public class ProtocolTests
     }
 
     [Fact]
-    public void MailIdListNotice_DrivesMailListRequestWithOnlyServerProvidedIds()
+    public void MailIdListNotice_DecodesPackedIdsLikeTheGame()
+    {
+        // Captured 0x2784 layout: field 1, wire type 2, varints packed into one blob.
+        // 2^35 is 34359738368, encoded as six varint bytes.
+        var ids = Protocol.ParseMailIdListNotice(Protocol.FBytes(1,
+            [0x29, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x29]));
+
+        Assert.Equal(new ulong[] { 41, 34359738368UL }, ids);
+    }
+
+    [Fact]
+    public void MailIdListNotice_AcceptsUnpackedIds()
     {
         var ids = Protocol.ParseMailIdListNotice(Protocol.Concat(
             Protocol.FVarint(1, 41),
@@ -44,11 +55,23 @@ public class ProtocolTests
             Protocol.FVarint(1, 41)));
 
         Assert.Equal(new ulong[] { 41, 42 }, ids);
+    }
+
+    [Fact]
+    public void BuildMailListRequest_PacksServerProvidedIdsLikeTheGame()
+    {
+        var ids = new ulong[] { 41, 42, 41 };
+
         var frame = Assert.Single(new Protocol.FrameReader().Feed(Protocol.BuildMailListRequest(ids)));
+
         Assert.Equal(Protocol.MailListRequest, frame.Opcode);
-        Assert.Equal(new ulong[] { 41, 42 }, Protocol.Parse(frame.Body)
-            .Where(field => field.Number == 1)
-            .Select(field => field.Varint));
+        Assert.Equal(Protocol.FBytes(1, [0x29, 0x2A]), frame.Body);
+        Assert.Throws<ArgumentException>(() => Protocol.BuildMailListRequest([0]));
+    }
+
+    [Fact]
+    public void BuildMailListRequest_WithoutIds_Throws()
+    {
         Assert.Throws<ArgumentException>(() => Protocol.BuildMailListRequest([]));
     }
 
@@ -362,7 +385,7 @@ public class ProtocolTests
         };
         var catalog = new CityGrowthCatalog(1,
         [
-            new CityBuildingLevelRule(1000, 10, 0, [], [
+            new CityBuildingLevelRule(1000, 10, CityGrowthPlanner.CastleAbNumber, [], [
                 new CityBuildingRequirement(1002, 9),
                 new CityBuildingRequirement(1001, 9)
             ], 86_400, "city_name1000"),
@@ -400,7 +423,7 @@ public class ProtocolTests
         };
         var catalog = new CityGrowthCatalog(1,
         [
-            new CityBuildingLevelRule(1000, 2, 0, [
+            new CityBuildingLevelRule(1000, 2, CityGrowthPlanner.CastleAbNumber, [
                 new CityResourceRequirement(1, 3, 500)
             ], [], 600, "city_name1000")
         ], new Dictionary<uint, string> { [3] = "food" });
@@ -644,7 +667,7 @@ public class ProtocolTests
     {
         var catalog = new CityGrowthCatalog(1,
         [
-            new CityBuildingLevelRule(1000, 2, 0,
+            new CityBuildingLevelRule(1000, 2, CityGrowthPlanner.CastleAbNumber,
             [
                 new CityResourceRequirement(1, 3, 60),
                 new CityResourceRequirement(1, 3, 60)
@@ -1185,6 +1208,23 @@ public class ProtocolTests
             CollectMailBody("type.googleapis.com/protomsg.ReportBattleContent", 15202));
 
         Assert.Null(report);
+    }
+
+    [Fact]
+    public void ParseMailNewNoticeId_ReadsAnnouncedMailId()
+    {
+        var mail = Protocol.Concat(
+            Protocol.FVarint(1, 258394028620675477UL),
+            Protocol.FVarint(2, 3001));
+        var body = Protocol.FMsg(1, mail);
+
+        Assert.Equal(258394028620675477UL, Protocol.ParseMailNewNoticeId(body));
+    }
+
+    [Fact]
+    public void ParseMailNewNoticeId_ReturnsZeroWithoutMail()
+    {
+        Assert.Equal(0UL, Protocol.ParseMailNewNoticeId(Array.Empty<byte>()));
     }
 
     // ---- Refinery (TroopEquipFarm) -------------------------------------------

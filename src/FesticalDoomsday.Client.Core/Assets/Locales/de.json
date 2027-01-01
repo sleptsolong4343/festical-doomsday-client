@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "Belohnungen automatisch sammeln ist an: Belohnungen werden alle 30 Minuten auf jedem verbundenen Konto gesammelt.",
     "AutoCollectRewardsOff": "Belohnungen automatisch sammeln ist aus.",
     "GiftCollectPassDone": "Belohnungssammlung beendet: {0} Konto/Konten gesammelt, {1} übersprungen, {2} fehlgeschlagen.",
-    "GiftCollectResult": "Belohnungssammlung ({0}): {1} Allianzgeschenke, {2} Aktivitätsbelohnungen, {3} Shop-Belohnungen, {4} Alliance-Fort-Besetzungen.",
+    "GiftCollectResult": "Belohnungssammlung ({0}): {1} Allianzgeschenke, {2} Aktivitätsbelohnungen, {3} Shop-Belohnungen, {4} Alliance-Fort-Besetzungen, {5} Postbelohnungen.",
     "AllianceTechnology": "Alliance Technology",
     "AllianceTechnologyTip": "Alliance Technology öffnen: jede Stunde verfügbare Chancen auf jedem verbundenen Konto zuerst an die markierte Technologie spenden, dann auf eine andere offene Technologie ausweichen; wiederholbares Sustained Battle erst nach dem Freischalten nutzen.",
     "AllianceTechDonate": "Alliance-Technology-Spende",

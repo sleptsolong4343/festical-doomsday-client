@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "自动领取奖励已开启：每 30 分钟在每个已连接账号上领取奖励。",
     "AutoCollectRewardsOff": "自动领取奖励已关闭。",
     "GiftCollectPassDone": "奖励领取完成：已领取 {0} 个账号，跳过 {1}，失败 {2}。",
-    "GiftCollectResult": "奖励领取（{0}）：{1} 个联盟礼物，{2} 个活动奖励，{3} 个商店奖励，{4} 次 Alliance Fort 占领。",
+    "GiftCollectResult": "奖励领取（{0}）：{1} 个联盟礼物，{2} 个活动奖励，{3} 个商店奖励，{4} 次 Alliance Fort 占领，{5} 次邮件奖励。",
     "AllianceTechnology": "Alliance Technology",
     "AllianceTechnologyTip": "打开 Alliance Technology：每小时将每个已连接账号的可用机会优先捐赠给标记的科技，然后回退到其他已开放科技；可重复的 Sustained Battle 解锁后才使用。",
     "AllianceTechDonate": "Alliance Technology 捐赠",

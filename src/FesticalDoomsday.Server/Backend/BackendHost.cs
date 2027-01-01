@@ -29,6 +29,8 @@ public sealed class BackendHost : ITelegramControlBackend, IDisposable
     private readonly Dictionary<string, AccountConnectionState> _accounts = new(StringComparer.Ordinal);
     private bool _disposed;
 
+    public event Action<string>? AccountConnected;
+
     public BackendHost(IBackendSession session, EventHub events)
     {
         _session = session;
@@ -102,11 +104,14 @@ public sealed class BackendHost : ITelegramControlBackend, IDisposable
 
     private void OnEventReceived(string line)
     {
-        UpdateConnectionState(line);
+        var connectedAccount = UpdateConnectionState(line);
         _events.Publish(line);
+        if (connectedAccount is not null)
+            AccountConnected?.Invoke(connectedAccount);
     }
 
-    private void UpdateConnectionState(string line)
+    /// <summary>Returns the account when this event reports it connected.</summary>
+    private string? UpdateConnectionState(string line)
     {
         try
         {
@@ -118,12 +123,12 @@ public sealed class BackendHost : ITelegramControlBackend, IDisposable
                 !root.TryGetProperty("account", out var accountElement) ||
                 accountElement.ValueKind != JsonValueKind.String)
             {
-                return;
+                return null;
             }
 
             var account = accountElement.GetString();
             if (string.IsNullOrEmpty(account))
-                return;
+                return null;
 
             var connecting = root.TryGetProperty("connecting", out var connectingElement) &&
                              connectingElement.ValueKind == JsonValueKind.True;
@@ -132,10 +137,12 @@ public sealed class BackendHost : ITelegramControlBackend, IDisposable
 
             lock (_stateLock)
                 _accounts[account] = new AccountConnectionState(connected, connecting && !connected);
+            return connected ? account : null;
         }
         catch (JsonException)
         {
             // A non-JSON line is still forwarded to subscribers.
+            return null;
         }
     }
 

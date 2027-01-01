@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "報酬の自動受け取りはオンです: 接続中のすべてのアカウントで30分ごとに報酬を受け取ります。",
     "AutoCollectRewardsOff": "報酬の自動受け取りはオフです。",
     "GiftCollectPassDone": "報酬の受け取りが完了: {0} アカウントで受取、{1} スキップ、{2} 失敗。",
-    "GiftCollectResult": "報酬の受け取り ({0}): 同盟ギフト {1}、イベント報酬 {2}、ショップ報酬 {3}、Alliance Fort受取 {4}。",
+    "GiftCollectResult": "報酬の受け取り ({0}): 同盟ギフト {1}、イベント報酬 {2}、ショップ報酬 {3}、Alliance Fort受取 {4}、メール報酬 {5}。",
     "AllianceTechnology": "同盟技術",
     "AllianceTechnologyTip": "同盟技術を開きます: 1時間ごとに、接続中の各アカウントの利用可能な回数を、まず指定した技術に寄付し、そのほかに開放されている技術へ切り替えます。繰り返し可能なSustained Battleは解放後にのみ使います。",
     "AllianceTechDonate": "同盟技術への寄付",

@@ -243,28 +243,28 @@ when no suitable cached node is available:
    supplies a candidate entity id and position, but has no occupancy field; it is
    inserted as occupancy-unknown and cannot be dispatched until a fresh entity
    sync confirms it free.
-3. A reply with `ErrorCode != 0` is negative for the requested level. Auto (configured
-   level `0`): on error `5047` (no node at this level) the slot's auto level steps down
-   by one (`7 → 6 → … → 1`) and the next search is sent at once. The stepped-down level
-   is kept per slot for the same castle level and cleared on castle level change, plan
-   restart, or reconnect. At level `1` a failed search keeps the 30 s backoff. A manual
-   level never steps down: it is searched strictly and retried after the 30 s backoff.
-   The configured slot level is never changed.
+3. A reply with `ErrorCode != 0` is negative for the requested level. On `5047` (no node at
+   this level) or `7001` the level steps down by one (`7 → 6 → … → 1`), for auto (`0`) and
+   manual levels alike, and the next search is sent at once. The stepped-down level is kept
+   per resource and configured level for 15 minutes, and cleared on castle level change,
+   plan change, watchdog refresh, or reconnect; the configured slot level is never changed.
+   When level `1` also fails, that resource is paused for 15 minutes and slots gather the
+   other unlocked resources (food/wood/steel/oil). Pauses are ignored if every resource is
+   paused. Four server refusals of `0x278F` in a row for one resource pause it the same way.
 4. Auto sends the castle-derived level (clamped to the resource's node levels), so the
    reply's `SearchLevel` names the level that was searched.
-5. A rejected search at level `1` keeps the 30 s backoff. A stale or occupancy-unknown
-   candidate is never dispatched.
+5. A stale or occupancy-unknown candidate is never dispatched.
 
-Only one pending MapSearch entry exists per resource type to keep reply correlation
-safe:
+Only one pending MapSearch entry exists per resource and configured level to keep reply
+correlation safe:
 
 - `Requested`: search is in flight or waiting for a reply.
 - `Replied`: candidate is known and waiting for fresh occupancy evidence.
 
-A repeated search while an entry is pending is not sent. `Requested` retries after
-30 seconds without a reply; a `Replied` candidate is also refreshed after 30 seconds
-if no usable cache update arrives. Once a march is accepted, its search entry is
-released so another configured queue for the same resource can find a distinct tile.
+Any slot may dispatch to the searched candidate once it is confirmed free. A repeated search
+is not sent while an entry is fresh; after 30 seconds without a usable result any slot retries
+it. After 3 unsuccessful searches the level steps down as above. An accepted march releases
+the entry so another configured queue for the same resource can find a distinct tile.
 
 The `FarmNodeCache` merges MapSearch candidates with `0x298D` updates. Explicit
 occupancy from component 2 or component 9 field 5 is required for selection; an

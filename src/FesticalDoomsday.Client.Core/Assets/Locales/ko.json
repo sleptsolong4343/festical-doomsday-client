@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "보상 자동 수령이 켜져 있습니다: 30분마다 연결된 모든 계정에서 보상을 수령합니다.",
     "AutoCollectRewardsOff": "보상 자동 수령이 꺼져 있습니다.",
     "GiftCollectPassDone": "보상 수령 완료: {0}개 계정 수령, {1}개 건너뜀, {2}개 실패.",
-    "GiftCollectResult": "보상 수령({0}): 연합 선물 {1}, 활동 보상 {2}, 상점 보상 {3}, Alliance Fort 수령 {4}.",
+    "GiftCollectResult": "보상 수령({0}): 연합 선물 {1}, 활동 보상 {2}, 상점 보상 {3}, Alliance Fort 수령 {4}, 우편 보상 {5}.",
     "AllianceTechnology": "연합 기술",
     "AllianceTechnologyTip": "연합 기술을 엽니다: 매시간 연결된 각 계정에서 보유 기회를 표시한 기술에 먼저 기부하고, 그렇지 못하면 다른 열린 기술로 대체합니다. 반복 가능한 Sustained Battle은 해금 후에만 사용합니다.",
     "AllianceTechDonate": "연합 기술 기부",

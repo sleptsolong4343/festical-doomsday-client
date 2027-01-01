@@ -8,11 +8,19 @@ public sealed class TelegramControlConfiguration
     public string BotToken { get; set; } = string.Empty;
     public List<long> SuperAdminIds { get; set; } = [];
     public Dictionary<string, List<long>> GroupManagerIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public int RotationBatchSize { get; set; } = GrowUpRotationPlanner.DefaultBatchSize;
+    public int RotationBatchMinutes { get; set; } = GrowUpRotationPlanner.DefaultBatchMinutes;
+    /// <summary>The account group picked last; headless mode connects it. Empty or "*" means all.</summary>
+    public string LastSelectedGroup { get; set; } = string.Empty;
 
     public void Validate()
     {
         if (BotToken.Length > 256)
             throw new ArgumentException("BotToken is too long.");
+        if (RotationBatchSize is < 1 or > GrowUpRotationService.MaxBatchSize)
+            throw new ArgumentException("Rotation batch size is out of range.");
+        if (RotationBatchMinutes is < 1 or > GrowUpRotationService.MaxMinutes)
+            throw new ArgumentException("Rotation batch minutes are out of range.");
         if (SuperAdminIds.Any(id => id <= 0))
             throw new ArgumentException("Telegram user IDs must be positive integers.");
         if (GroupManagerIds.Any(pair => string.IsNullOrWhiteSpace(pair.Key) || pair.Key.Length > 100))
@@ -24,6 +32,9 @@ public sealed class TelegramControlConfiguration
     public TelegramControlConfiguration Copy() => new()
     {
         BotToken = BotToken,
+        RotationBatchSize = RotationBatchSize,
+        RotationBatchMinutes = RotationBatchMinutes,
+        LastSelectedGroup = LastSelectedGroup ?? string.Empty,
         SuperAdminIds = SuperAdminIds.Distinct().ToList(),
         GroupManagerIds = GroupManagerIds
             .Where(pair => !string.IsNullOrWhiteSpace(pair.Key))
@@ -58,6 +69,18 @@ public sealed class TelegramControlSettingsStore
         {
             lock (_lock)
                 return _configuration.Copy();
+        }
+    }
+
+    public void RememberGroup(string group)
+    {
+        lock (_lock)
+        {
+            if (string.Equals(_configuration.LastSelectedGroup, group, StringComparison.Ordinal))
+                return;
+            var configuration = _configuration.Copy();
+            configuration.LastSelectedGroup = group;
+            Save(configuration);
         }
     }
 

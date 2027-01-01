@@ -351,7 +351,7 @@
     "AutoCollectRewardsOn": "इनाम ऑटो इकट्ठा करें चालू है: हर 30 मिनट में हर कनेक्टेड अकाउंट पर इनाम इकट्ठे होते हैं।",
     "AutoCollectRewardsOff": "इनाम ऑटो इकट्ठा करें बंद है।",
     "GiftCollectPassDone": "इनाम संग्रह पूरा: {0} अकाउंट से इकट्ठा, {1} छोड़े गए, {2} असफल।",
-    "GiftCollectResult": "इनाम संग्रह ({0}): {1} एलायंस उपहार, {2} गतिविधि इनाम, {3} शॉप इनाम, {4} Alliance Fort दावे।",
+    "GiftCollectResult": "इनाम संग्रह ({0}): {1} एलायंस उपहार, {2} गतिविधि इनाम, {3} शॉप इनाम, {4} Alliance Fort दावे, {5} मेल इनाम।",
     "AllianceTechnology": "Alliance Technology",
     "AllianceTechnologyTip": "Alliance Technology खोलें: हर घंटे हर कनेक्टेड अकाउंट की उपलब्ध मौकों को पहले चिह्नित तकनीक पर दान करें, फिर किसी अन्य खुली तकनीक पर जाएँ; दोहराने योग्य Sustained Battle का उपयोग खुलने के बाद ही करें।",
     "AllianceTechDonate": "Alliance Technology दान",

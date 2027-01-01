@@ -11,6 +11,8 @@ public sealed class BackendBridgeTelegramBackend : ITelegramControlBackend, IDis
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private bool _disposed;
 
+    public event Action<string>? AccountConnected;
+
     public BackendBridgeTelegramBackend(BackendBridge bridge, EventHub events)
     {
         _bridge = bridge;
@@ -55,6 +57,8 @@ public sealed class BackendBridgeTelegramBackend : ITelegramControlBackend, IDis
             var connected = root.TryGetProperty("connected", out var connectedElement) && connectedElement.ValueKind == JsonValueKind.True;
             lock (_lock)
                 _connected[account] = connected;
+            if (connected)
+                AccountConnected?.Invoke(account);
         }
         catch (JsonException)
         {

@@ -140,14 +140,14 @@ public class ConnectionStabilityTests
     // ---- the fleet's connect queue -----------------------------------------
 
     [Fact]
-    public void ConnectConcurrency_DefaultsToFiveAndClampsTheOverride()
+    public void ConnectConcurrency_DefaultsToThreeAndClampsTheOverride()
     {
         var before = Environment.GetEnvironmentVariable("DLS_CONNECT_CONCURRENCY");
         try
         {
             Environment.SetEnvironmentVariable("DLS_CONNECT_CONCURRENCY", null);
-            Assert.Equal(5, BackendService.ConnectConcurrency);
-            Assert.Equal(5, ConnectPacing.Concurrency);
+            Assert.Equal(3, BackendService.ConnectConcurrency);
+            Assert.Equal(3, ConnectPacing.Concurrency);
 
             Environment.SetEnvironmentVariable("DLS_CONNECT_CONCURRENCY", "0");
             Assert.Equal(1, BackendService.ConnectConcurrency);
@@ -159,7 +159,7 @@ public class ConnectionStabilityTests
             Assert.Equal(9, ConnectPacing.Concurrency);
 
             Environment.SetEnvironmentVariable("DLS_CONNECT_CONCURRENCY", "not-a-number");
-            Assert.Equal(5, BackendService.ConnectConcurrency);
+            Assert.Equal(3, BackendService.ConnectConcurrency);
         }
         finally
         {

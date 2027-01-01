@@ -376,7 +376,7 @@ public sealed class ServerApiTests
             ("/api/v1/transport/bulk", "{\"accounts\":[],\"targetId\":9,\"foodMillions\":5}"),
             ("/api/v1/transport/bulk", "{\"accounts\":[\"a.json\"],\"targetId\":9,\"foodMillions\":18446744073710}"),
             ("/api/v1/accounts/alliance/help-mode", "{\"account\":\"a.json\",\"mode\":\"warp\"}"),
-            ("/api/v1/accounts/growup/start", "{\"account\":\"a.json\"}"),
+            ("/api/v1/accounts/growup/start", "{\"account\":\"a.json\",\"mode\":\"farm\"}"),
             ("/api/v1/accounts/farm/plan", "{\"account\":\"a.json\",\"plan\":[]}"),
             ("/api/v1/automation/auto-connect", "{}"),
             ("/api/v1/accounts/items/use", "{\"account\":\"a.json\",\"itemId\":0,\"count\":0}")

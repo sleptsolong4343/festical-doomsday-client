@@ -224,6 +224,12 @@
                     <Button x:Name="GrowUpGroupButton" Classes="secondary" Margin="0,0,8,6"
                             Content="{loc:Loc Key=GrowUpButton}" ToolTip.Tip="{loc:Loc Key=GrowUpGroupTip}"
                             Click="GrowUpGroup_Click" />
+                    <Button x:Name="GrowUpResearchToggleButton" Classes="secondary" Margin="0,0,8,6"
+                            Content="{loc:Loc Key=GrowUpToggleResearchOff}" ToolTip.Tip="{loc:Loc Key=GrowUpToggleResearchTip}"
+                            Click="GrowUpResearchToggle_Click" />
+                    <Button x:Name="GrowUpHeroesToggleButton" Classes="secondary" Margin="0,0,8,6"
+                            Content="{loc:Loc Key=GrowUpToggleHeroesOff}" ToolTip.Tip="{loc:Loc Key=GrowUpToggleHeroesTip}"
+                            Click="GrowUpHeroesToggle_Click" />
                     <Button x:Name="GrowUpRotationButton" Classes="secondary" Margin="0,0,8,6"
                             Content="{loc:Loc Key=GrowUpRotationStart}" ToolTip.Tip="{loc:Loc Key=GrowUpRotationTip}"
                             Click="GrowUpRotation_Click" />

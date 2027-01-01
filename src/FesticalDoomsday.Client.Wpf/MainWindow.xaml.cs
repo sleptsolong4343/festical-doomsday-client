@@ -620,7 +620,8 @@ public partial class MainWindow : Window
                 wood_millions = wood,
                 steel_millions = steel,
                 oil_millions = oil,
-                use_bag_resources = true
+                use_bag_resources = true,
+                split_total = true
             });
             AddLog(Localizer.Instance.Format("BulkTransportQueued", accounts.Length), "success");
         }

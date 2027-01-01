@@ -45,6 +45,8 @@ public sealed class AccountSession : INotifyPropertyChanged
     private string _allianceHelpMode = "human";
     private bool _bountyAutoEnabled;
     private bool _refineryAutoEnabled;
+    private bool _growUpResearchTarget;
+    private bool _growUpHeroesTarget;
     private string _customName = string.Empty;
     private string _accountId = string.Empty;
     private bool _playerKnown;
@@ -119,6 +121,10 @@ public sealed class AccountSession : INotifyPropertyChanged
                                  bountyAuto.ValueKind == System.Text.Json.JsonValueKind.True;
             _refineryAutoEnabled = document.RootElement.TryGetProperty("refinery_auto_enabled", out var refineryAuto) &&
                                    refineryAuto.ValueKind == System.Text.Json.JsonValueKind.True;
+            _growUpResearchTarget = document.RootElement.TryGetProperty("growup_research_target", out var growUpResearch) &&
+                                    growUpResearch.ValueKind == System.Text.Json.JsonValueKind.True;
+            _growUpHeroesTarget = document.RootElement.TryGetProperty("growup_heroes_target", out var growUpHeroes) &&
+                                  growUpHeroes.ValueKind == System.Text.Json.JsonValueKind.True;
         }
         catch
         {
@@ -315,6 +321,26 @@ public sealed class AccountSession : INotifyPropertyChanged
         }
     }
 
+    public bool GrowUpResearchTarget
+    {
+        get => _growUpResearchTarget;
+        set
+        {
+            if (Set(ref _growUpResearchTarget, value))
+                PersistPerAccountAutomation();
+        }
+    }
+
+    public bool GrowUpHeroesTarget
+    {
+        get => _growUpHeroesTarget;
+        set
+        {
+            if (Set(ref _growUpHeroesTarget, value))
+                PersistPerAccountAutomation();
+        }
+    }
+
     public void PersistPerAccountAutomation()
     {
         try
@@ -325,6 +351,8 @@ public sealed class AccountSession : INotifyPropertyChanged
             root["alliance_help_mode"] = AllianceHelpMode;
             root["bounty_auto_enabled"] = BountyAutoEnabled;
             root["refinery_auto_enabled"] = RefineryAutoEnabled;
+            root["growup_research_target"] = GrowUpResearchTarget;
+            root["growup_heroes_target"] = GrowUpHeroesTarget;
             File.WriteAllText(CapturePath, root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }),
                 new System.Text.UTF8Encoding(false));
         }

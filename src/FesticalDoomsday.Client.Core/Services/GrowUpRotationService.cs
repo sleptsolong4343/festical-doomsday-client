@@ -11,7 +11,7 @@ public readonly record struct GrowUpRotationStatus(
 
 /// <summary>
 /// Power-saving rotation "Стройка + Тренировка" without a window: all accounts of the group sleep
-/// (GrowUP and training off, farm and alliance help keep running), then one batch at a time gets
+/// (GrowUP and training off; they stay connected, so farm and alliance help keep running), then one batch at a time gets
 /// GrowUP and automatic training for the batch interval. Used by the Telegram bot and headless mode.
 /// The desktop window runs the same planner on its own account objects.
 /// </summary>
@@ -58,6 +58,16 @@ public sealed class GrowUpRotationService : IDisposable
         {
             lock (_lock)
                 return _enabled;
+        }
+    }
+
+    /// <summary>Whether any account of the rotation scope is still in the account list.</summary>
+    public bool HasMembers
+    {
+        get
+        {
+            lock (_lock)
+                return Members().Count > 0;
         }
     }
 
@@ -123,12 +133,26 @@ public sealed class GrowUpRotationService : IDisposable
         }
     }
 
-    /// <summary>Stops the rotation; GrowUP and training are turned off on the active batch. Returns how many accounts were stopped.</summary>
+    /// <summary>
+    /// Changes batch size and interval of a running rotation. The current batch keeps its timer;
+    /// the new values take effect on the next batch switch.
+    /// </summary>
+    public void UpdateBatchSettings(int batchSize, int minutes)
+    {
+        lock (_lock)
+        {
+            _batchSize = Math.Clamp(batchSize, 1, MaxBatchSize);
+            _minutes = Math.Clamp(minutes, 1, MaxMinutes);
+        }
+    }
+
+    /// <summary>Stops the rotation; GrowUP and training are turned off on every account of the scope, all of which stay connected. Returns how many accounts were stopped.</summary>
     public int Stop()
     {
         lock (_lock)
         {
             _timer.Change(Timeout.Infinite, Timeout.Infinite);
+            var members = Members();
             _enabled = false;
             _scope = null;
             _cursor = 0;
@@ -136,8 +160,9 @@ public sealed class GrowUpRotationService : IDisposable
             _batchCount = 0;
 
             var stopped = 0;
-            foreach (var path in _active)
+            foreach (var path in members)
             {
+                _backend.TrySend(KeepOnlineCommand(path, false));
                 if (_backend.IsConnected(path) && SendSleep(path))
                     stopped++;
             }
@@ -173,6 +198,8 @@ public sealed class GrowUpRotationService : IDisposable
             return;
 
         _timer.Change(Timeout.Infinite, Timeout.Infinite);
+        foreach (var path in Members())
+            _backend.TrySend(KeepOnlineCommand(path, true));
         var queue = Queue();
         var plan = GrowUpRotationPlanner.PlanStep(queue, _cursor, _batchSize, _stepIndex, _active.ToList(),
             StringComparer.OrdinalIgnoreCase);
@@ -223,14 +250,14 @@ public sealed class GrowUpRotationService : IDisposable
         return growUpStarted || trainingStarted;
     }
 
-    private IReadOnlyList<string> Queue()
-    {
-        var all = _loadAccounts();
-        return all
-            .Where(path => _scope is null || _scope.Contains(path))
-            .Where(_backend.IsConnected)
-            .ToList();
-    }
+    /// <summary>Every account of the scope, connected or not.</summary>
+    private IReadOnlyList<string> Members() => _loadAccounts()
+        .Where(path => _scope is null || _scope.Contains(path))
+        .ToList();
+
+    private IReadOnlyList<string> Queue() => Members()
+        .Where(_backend.IsConnected)
+        .ToList();
 
     public static object StartCommand(string path) => new
     {
@@ -254,6 +281,14 @@ public sealed class GrowUpRotationService : IDisposable
     {
         action = "growup_stop",
         account = path
+    };
+
+    /// <summary>Keeps the account connected for the rotation: the farm's Auto Disconnect stays off while enabled.</summary>
+    public static object KeepOnlineCommand(string path, bool enabled) => new
+    {
+        action = "rotation_keep_online",
+        account = path,
+        enabled
     };
 
     public static object TrainingStartCommand(string path) => new

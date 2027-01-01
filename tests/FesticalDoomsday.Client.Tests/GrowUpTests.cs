@@ -414,7 +414,7 @@ public class GrowUpTests
         var catalog = new CityGrowthCatalog(
             1,
             [
-                new CityBuildingLevelRule(1000, 6, 0, [], [
+                new CityBuildingLevelRule(1000, 6, CityGrowthPlanner.CastleAbNumber, [], [
                     new CityBuildingRequirement(1002, 5),
                     new CityBuildingRequirement(1032, 5)
                 ], 5_400, "city_name1000"),
@@ -489,7 +489,7 @@ public class GrowUpTests
         var catalog = new CityGrowthCatalog(
             1,
             [
-                new CityBuildingLevelRule(1000, 4, 0, [], [new CityBuildingRequirement(1004, 5)], 2, "city_name1000"),
+                new CityBuildingLevelRule(1000, 4, CityGrowthPlanner.CastleAbNumber, [], [new CityBuildingRequirement(1004, 5)], 2, "city_name1000"),
                 new CityBuildingLevelRule(1004, 5, 0, [], [], 2, "city_name1004"),
                 new CityBuildingLevelRule(1001, 2, 0, [], [], 2, "city_name1001")
             ],
@@ -514,6 +514,37 @@ public class GrowUpTests
         Assert.NotNull(recommendation);
         Assert.Equal(1001u, recommendation.BuildingId);
         Assert.Equal("ready", recommendation.Status);
+    }
+
+    [Fact]
+    public void CityGrowthPlanner_DoesNotRequestRefusedMissingPrerequisiteAgain()
+    {
+        // Police Station (1003) is refused by the server, so it must not come back as a
+        // missing_building that GrowUP re-sends on every pass.
+        var catalog = new CityGrowthCatalog(
+            1,
+            [
+                new CityBuildingLevelRule(1001, 2, 0, [], [new CityBuildingRequirement(1003, 1)], 2, "city_name1001"),
+                new CityBuildingLevelRule(1003, 1, 0, [], [], 2, "city_name1003")
+            ],
+            new Dictionary<uint, string>());
+        var snapshot = new CityInfoSnapshot
+        {
+            Buildings = [new CityBuildingInfo(3, 1001, 1, 0, 0)],
+            Works = [],
+            CityKnown = true,
+            QueueKnown = true,
+            ErrorCode = 0
+        };
+        var balances = new CityResourceBalances(0, 0, 0, 0);
+
+        var unblocked = CityGrowthPlanner.RecommendNext(snapshot, balances, catalog);
+        Assert.NotNull(unblocked);
+        Assert.Equal("missing_building", unblocked.Status);
+
+        var blocked = CityGrowthPlanner.RecommendNext(
+            snapshot, balances, catalog, new HashSet<uint> { 1003 });
+        Assert.Null(blocked);
     }
 
     [Fact]
